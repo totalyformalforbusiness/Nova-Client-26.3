@@ -7,6 +7,8 @@ import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -14,6 +16,7 @@ import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Properties;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -42,6 +45,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Vec3i;
 import net.minecraft.gizmos.GizmoStyle;
 import net.minecraft.gizmos.Gizmos;
+import net.minecraft.gizmos.TextGizmo;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.tags.BlockTags;
@@ -69,6 +73,7 @@ implements ClientModInitializer {
 
     public void onInitializeClient() {
         Waypoints.load();
+        Settings.load();
         Picked.load();
         Menu.init();
         Fullbright.init();
@@ -268,6 +273,10 @@ implements ClientModInitializer {
             }
         }
 
+        public static String title(double s) {
+            return s >= 28.0 ? "VERY LIKELY BASE" : s >= 20.0 ? "LIKELY BASE" : s >= 12.0 ? "SUSPICIOUS" : "LOW";
+        }
+
         public static List<Result> top(int n) {
             ArrayList<Result> all = new ArrayList<Result>(RESULTS.values());
             all.sort(Comparator.comparingDouble(Result::score).reversed());
@@ -294,7 +303,7 @@ implements ClientModInitializer {
 
     private static final class Visuals {
         private static final Map<Long, List<StorageEntry>> FOUND = new ConcurrentHashMap<>();
-        private static final int RADIUS = 8;
+        private static int RADIUS = 8;
         private static int cursor = 0;
         private static ClientLevel lastLevel;
 
@@ -309,10 +318,11 @@ implements ClientModInitializer {
                     lastLevel = client.level;
                     reset();
                 }
-                if (client.player == null || client.level == null || !Settings.storageEsp) {
+                if (client.player == null || client.level == null || !(Settings.storageEsp || Settings.lights)) {
                     FOUND.clear();
                     return;
                 }
+                RADIUS = Settings.range;
                 int width = RADIUS * 2 + 1;
                 int pcx = client.player.blockPosition().getX() >> 4;
                 int pcz = client.player.blockPosition().getZ() >> 4;
@@ -337,14 +347,16 @@ implements ClientModInitializer {
             for (int s = 0; s < sections.length && out.size() < 500; s++) {
                 LevelChunkSection section = sections[s];
                 if (section == null || section.hasOnlyAir()
-                        || !section.maybeHas(st -> Picked.BLOCKS.contains(st.getBlock()))) continue;
+                        || !section.maybeHas(st -> wanted(st.getBlock(), st.getLightEmission()))) continue;
                 int baseY = (chunk.getMinSectionY() + s) * 16;
                 for (int x = 0; x < 16; x++) {
                     for (int y = 0; y < 16; y++) {
                         for (int z = 0; z < 16 && out.size() < 500; z++) {
-                            Block block = section.getBlockState(x, y, z).getBlock();
-                            if (!Picked.BLOCKS.contains(block)) continue;
-                            int color = 0xFF000000 | block.defaultMapColor().col;
+                            var state = section.getBlockState(x, y, z);
+                            Block block = state.getBlock();
+                            if (!wanted(block, state.getLightEmission())) continue;
+                            boolean light = Settings.lights && isLight(block, state.getLightEmission());
+                            int color = light && !(Settings.storageEsp && Picked.BLOCKS.contains(block)) ? 0xFFFFE066 : Picked.color(block);
                             out.add(new StorageEntry(new BlockPos(cx * 16 + x, baseY + y, cz * 16 + z),
                                     color, 0x35000000 | color & 0xFFFFFF));
                         }
@@ -354,45 +366,76 @@ implements ClientModInitializer {
             FOUND.put(NovaClient.key(cx, cz), out);
         }
 
+        private static boolean isLight(Block b, int emission) {
+            if (emission <= 0) return false;
+            String id = Picked.id(b);
+            for (String k : new String[]{"torch", "lantern", "lamp", "candle", "campfire", "end_rod", "copper_bulb", "beacon", "froglight"}) {
+                if (id.contains(k)) return true;
+            }
+            return false;
+        }
+
+        private static boolean wanted(Block b, int emission) {
+            return Settings.storageEsp && Picked.BLOCKS.contains(b) || Settings.lights && isLight(b, emission);
+        }
+
+        private static void text(String t, Vec3 at, int color, float scale) {
+            Gizmos.billboardText(t, at, TextGizmo.Style.forColorAndCentered(color).withScale(scale)).setAlwaysOnTop();
+        }
+
+        private static void box(AABB box, int color) {
+            Gizmos.cuboid(box, GizmoStyle.strokeAndFill(color, 2.0f, 0x30000000 | color & 0xFFFFFF)).setAlwaysOnTop();
+        }
+
         private static void render() {
             Minecraft mc = Minecraft.getInstance();
             LocalPlayer player = mc.player;
-            if (player == null || mc.level == null) {
-                return;
-            }
-            if (Settings.storageEsp) {
+            if (player == null || mc.level == null) return;
+            // interpolate between ticks so nothing stutters when you jump or move
+            float pt = mc.getDeltaTracker().getGameTimeDeltaPartialTick(true);
+            int accent = Settings.accent();
+            if (Settings.storageEsp || Settings.lights) {
                 int drawn = 0;
                 for (List<StorageEntry> list : FOUND.values()) for (StorageEntry e : list) {
                     if (drawn++ >= 3000) break;
-                    Gizmos.cuboid((AABB)new AABB(e.pos()), (GizmoStyle)GizmoStyle.strokeAndFill((int)e.stroke(), (float)2.0f, (int)e.fill())).setAlwaysOnTop();
+                    box(new AABB(e.pos()), e.stroke());
                 }
             }
             if (Settings.chunkBoxes) {
-                double py = player.getY();
                 for (SusChunkModule.Result r : SusChunkModule.top(10)) {
                     if (r.score() < 12.0) continue;
-                    int color = r.score() >= 20.0 ? -53200 : -24528;
-                    AABB box = new AABB((double)(r.chunkX() * 16), py - 6.0, (double)(r.chunkZ() * 16), (double)(r.chunkX() * 16 + 16), py + 10.0, (double)(r.chunkZ() * 16 + 16));
-                    Gizmos.cuboid((AABB)box, (GizmoStyle)GizmoStyle.stroke((int)color, (float)2.0f)).setAlwaysOnTop();
+                    int color = r.score() >= 28.0 ? 0xFFFF2D2D : r.score() >= 20.0 ? 0xFFFF7A18 : 0xFFFFD23F;
+                    double x = r.chunkX() * 16, z = r.chunkZ() * 16;
+                    // fixed height band, so jumping does not move the box
+                    double y = Math.floor(player.getY() / 32.0) * 32.0;
+                    Gizmos.cuboid(new AABB(x, y, z, x + 16, y + 32, z + 16), GizmoStyle.stroke(color, 2.0f)).setAlwaysOnTop();
+                    if (!Settings.chunkLabels) continue;
+                    Vec3 at = new Vec3(x + 8, y + 22, z + 8);
+                    text(SusChunkModule.title(r.score()), at, color, 0.9f);
+                    text(String.format("score %.1f | storage %d | furnaces %d | hoppers %d | beds %d",
+                            r.score(), r.storage(), r.furnaces(), r.hoppers(), r.beds()), at.add(0, -1.6, 0), 0xFFFFFFFF, 0.5f);
                 }
+            }
+            Vec3 start = player.getEyePosition(pt).add(player.getViewVector(pt).scale(1.0));
+            for (AbstractClientPlayer other : mc.level.players()) {
+                if (other == player) continue;
+                Vec3 p = other.getPosition(pt);
+                if (Settings.esp) {
+                    box(new AABB(p.x - 0.4, p.y, p.z - 0.4, p.x + 0.4, p.y + other.getBbHeight() + 0.1, p.z + 0.4), accent);
+                    if (Settings.names) {
+                        text(other.getName().getString() + "  " + (int)player.distanceTo(other) + "m  " + (int)other.getHealth() + " hp",
+                                p.add(0, other.getBbHeight() + 0.6, 0), 0xFFFFFFFF, 0.6f);
+                    }
+                }
+                if (Settings.tracers) Gizmos.line(start, p.add(0, other.getBbHeight() / 2, 0), accent, 1.5f).setAlwaysOnTop();
             }
             if (Settings.waypoints) {
                 for (BlockPos wp : Waypoints.LIST) {
-                    Vec3 c = Vec3.atCenterOf((Vec3i)wp);
-                    Gizmos.cuboid((AABB)new AABB(wp), (GizmoStyle)GizmoStyle.strokeAndFill((int)-16718337, (float)2.0f, (int)805365247)).setAlwaysOnTop();
-                    Gizmos.line((Vec3)c, (Vec3)c.add(0.0, 40.0, 0.0), (int)-16718337, (float)2.0f).setAlwaysOnTop();
-                }
-            }
-            if (Settings.tracers) {
-                Vec3 start = player.getEyePosition().add(player.getLookAngle().scale(0.6));
-                for (AbstractClientPlayer other : mc.level.players()) {
-                    if (other == player) continue;
-                    Gizmos.line((Vec3)start, (Vec3)other.getBoundingBox().getCenter(), (int)-1, (float)1.5f).setAlwaysOnTop();
-                }
-                if (Settings.waypoints) {
-                    for (BlockPos wp : Waypoints.LIST) {
-                        Gizmos.line((Vec3)start, (Vec3)Vec3.atCenterOf((Vec3i)wp), (int)-16718337, (float)1.5f).setAlwaysOnTop();
-                    }
+                    Vec3 c = Vec3.atCenterOf(wp);
+                    box(new AABB(wp), 0xFF00E5FF);
+                    Gizmos.line(c, c.add(0, 40, 0), 0xFF00E5FF, 2.0f).setAlwaysOnTop();
+                    text((int)Math.sqrt(player.blockPosition().distSqr(wp)) + "m", c.add(0, 1.5, 0), 0xFF00E5FF, 0.8f);
+                    if (Settings.tracers) Gizmos.line(start, c, 0xFF00E5FF, 1.5f).setAlwaysOnTop();
                 }
             }
         }
@@ -409,6 +452,14 @@ implements ClientModInitializer {
             HudElementRegistry.attachElementAfter((Identifier)VanillaHudElements.HOTBAR, (Identifier)Identifier.fromNamespaceAndPath((String)"nova", (String)"radar"), (graphics, delta) -> Radar.draw(graphics));
         }
 
+        static void round(GuiGraphicsExtractor g, int x, int y, int w, int h, int c) {
+            g.fill(x + 3, y, x + w - 3, y + 1, c);
+            g.fill(x + 1, y + 1, x + w - 1, y + 3, c);
+            g.fill(x, y + 3, x + w, y + h - 3, c);
+            g.fill(x + 1, y + h - 3, x + w - 1, y + h - 1, c);
+            g.fill(x + 3, y + h - 1, x + w - 3, y + h, c);
+        }
+
         private static void dot(GuiGraphicsExtractor g, int cx, int cy, int half, double dx, double dz, int color) {
             int ox = (int)Math.round(dx);
             int oz = (int)Math.round(dz);
@@ -419,6 +470,22 @@ implements ClientModInitializer {
         }
 
         static void draw(GuiGraphicsExtractor g) {
+            Minecraft m = Minecraft.getInstance();
+            if (m.player != null && Settings.hud) {
+                var f = m.font;
+                int y = 6;
+                round(g, 4, y - 2, f.width("NOVA CLIENT") + 8, 13, 0xC0101016);
+                g.text(f, "NOVA CLIENT", 8, y + 1, Settings.accent(), true);
+                for (String[] mod : new String[][]{{"Fullbright", "fullbright"}, {"Player ESP", "esp"}, {"Tracers", "tracers"},
+                        {"Block ESP", "storageEsp"}, {"Light Finder", "lights"}, {"Sus Chunk", "susChunk"}}) {
+                    if (!Settings.get(mod[1])) continue;
+                    y += 11;
+                    g.fill(4, y + 3, 6, y + 12, Settings.accent());
+                    g.text(f, mod[0], 9, y + 4, 0xFFFFFFFF, true);
+                }
+                BlockPos b = m.player.blockPosition();
+                g.text(f, "XYZ " + b.getX() + " " + b.getY() + " " + b.getZ(), 6, y + 18, 0xFFCCCCCC, true);
+            }
             if (!Settings.radar) {
                 return;
             }
@@ -470,6 +537,28 @@ implements ClientModInitializer {
             return BuiltInRegistries.BLOCK.getKey(b).toString();
         }
 
+        static final int[] PALETTE = {0xFFFF3B3B, 0xFFFF8C1A, 0xFFFFE066, 0xFF4ADE4A, 0xFF22E5C8,
+                0xFF2F8CFF, 0xFF8B5CF6, 0xFFFF55CC, 0xFFFFFFFF, 0xFF8A5A2B};
+
+        static int color(Block b) {
+            String saved = Settings.P.getProperty("color." + id(b));
+            if (saved != null) {
+                try {
+                    return PALETTE[Math.floorMod(Integer.parseInt(saved), PALETTE.length)];
+                } catch (NumberFormatException e) {
+                    LOG.warn("[Nova] bad color for {}", id(b));
+                }
+            }
+            return 0xFF000000 | b.defaultMapColor().col;
+        }
+
+        static void setColor(Block b, int index) {
+            if (index < 0) Settings.P.remove("color." + id(b));
+            else Settings.P.setProperty("color." + id(b), String.valueOf(index));
+            Settings.save();
+            Visuals.reset();
+        }
+
         static void load() {
             try {
                 Set<String> ids = new LinkedHashSet<>(Files.exists(file()) ? Files.readAllLines(file())
@@ -494,84 +583,123 @@ implements ClientModInitializer {
         }
     }
 
-    private record Row(int x, int y, int w, String name, BooleanSupplier on, Runnable click) {
-        boolean has(double mx, double my) {
-            return mx >= x && mx < x + w && my >= y && my < y + 16;
-        }
-    }
+    private record Row(String name, String key, Runnable click, List<Row> sub) {}
+
+    private record Hit(int y, int h, Row row) {}
 
     private static final class MenuScreen extends Screen {
-        private static final int ACCENT = 0xFF8B5CF6;
-        private final List<Row> rows = new ArrayList<>();
-        private int left, top, pw;
+        private static final String[] TABS = {"Render", "Finder", "Waypoints", "Themes"};
+        private static int tab = 0;
+        private static String open = "";
+        private final List<Hit> hits = new ArrayList<>();
+        private final long opened = System.currentTimeMillis();
+        private int x, y;
 
         MenuScreen() {
             super(Component.literal("Nova Client"));
         }
 
-        protected void init() {
-            rows.clear();
-            pw = Math.min(110, (this.width - 30) / 4);
-            left = (this.width - (pw * 4 + 18)) / 2;
-            top = Math.max(24, this.height / 2 - 90);
-            add(0, 0, "Fullbright", () -> Settings.fullbright, () -> Settings.fullbright ^= true);
-            add(0, 1, "Player ESP", () -> Settings.esp, () -> Settings.esp ^= true);
-            add(0, 2, "Tracers", () -> Settings.tracers, () -> Settings.tracers ^= true);
-            add(1, 0, "Block ESP", () -> Settings.storageEsp, () -> Settings.storageEsp ^= true);
-            add(1, 1, "Pick blocks >", null, () -> this.minecraft.gui.setScreen(new PickScreen()));
-            add(2, 0, "Sus Chunk", () -> Settings.susChunk, () -> Settings.susChunk ^= true);
-            add(2, 1, "Chunk Boxes", () -> Settings.chunkBoxes, () -> Settings.chunkBoxes ^= true);
-            add(2, 2, "Radar", () -> Settings.radar, () -> Settings.radar ^= true);
-            add(3, 0, "Show", () -> Settings.waypoints, () -> Settings.waypoints ^= true);
-            add(3, 1, "Add here", null, () -> Waypoints.add(this.minecraft.player.blockPosition()));
-            add(3, 2, "Top chunk", null, () -> {
-                for (SusChunkModule.Result r : SusChunkModule.top(1)) {
-                    Waypoints.add(new BlockPos(r.chunkX() * 16 + 8, this.minecraft.player.blockPosition().getY(), r.chunkZ() * 16 + 8));
-                }
-            });
-            add(3, 3, "Clear all", null, Waypoints::clear);
+        private static Row row(String name, String key, Row... sub) {
+            return new Row(name, key, () -> Settings.flip(key), List.of(sub));
         }
 
-        private void add(int panel, int row, String name, BooleanSupplier on, Runnable click) {
-            rows.add(new Row(left + panel * (pw + 6), top + 20 + row * 18, pw, name, on, click));
+        private static Row action(String name, Runnable run) {
+            return new Row(name, null, run, List.of());
         }
+
+        private List<Row> rows() {
+            if (tab == 0) return List.of(
+                    row("Fullbright", "fullbright"),
+                    row("Player ESP", "esp", row("Name tags", "names")),
+                    row("Tracers", "tracers"),
+                    row("Block ESP", "storageEsp",
+                            action("Pick blocks...", () -> this.minecraft.gui.setScreen(new PickScreen())),
+                            action("Range: " + Settings.range + " chunks", () -> { Settings.range = Settings.range >= 12 ? 4 : Settings.range + 4; Settings.save(); Visuals.reset(); })),
+                    row("HUD", "hud", row("Radar", "radar")));
+            if (tab == 1) return List.of(
+                    row("Sus Chunk", "susChunk", row("Chunk boxes", "chunkBoxes"), row("Chunk titles", "chunkLabels")),
+                    row("Artificial Light Finder", "lights"));
+            if (tab == 2) return List.of(
+                    row("Show waypoints", "waypoints"),
+                    action("Add waypoint here", () -> Waypoints.add(this.minecraft.player.blockPosition())),
+                    action("Waypoint on top chunk", () -> {
+                        for (SusChunkModule.Result r : SusChunkModule.top(1)) {
+                            Waypoints.add(new BlockPos(r.chunkX() * 16 + 8, this.minecraft.player.blockPosition().getY(), r.chunkZ() * 16 + 8));
+                        }
+                    }),
+                    action("Clear all (" + Waypoints.LIST.size() + ")", Waypoints::clear));
+            List<Row> themes = new ArrayList<>();
+            for (int i = 0; i < Settings.THEMES.length; i++) {
+                int n = i;
+                themes.add(action((Settings.theme == n ? "> " : "") + Settings.THEMES[n], () -> { Settings.theme = n; Settings.save(); }));
+            }
+            return themes;
+        }
+
+        protected void init() {}
 
         @Override
         public void extractRenderState(GuiGraphicsExtractor g, int mx, int my, float delta) {
             super.extractRenderState(g, mx, my, delta);
-            String[] titles = {"Render", "Blocks", "Finder", "Waypoints"};
-            for (int i = 0; i < 4; i++) {
-                int x = left + i * (pw + 6);
-                g.fill(x, top, x + pw, top + 96, 0xE6121218);
-                g.fill(x, top, x + pw, top + 2, ACCENT);
-                g.text(this.font, titles[i], x + 6, top + 7, 0xFFFFFFFF, true);
+            float t = Math.min(1f, (System.currentTimeMillis() - opened) / 180f);
+            int accent = Settings.accent();
+            x = this.width / 2 - 150;
+            y = this.height / 2 - 100 + (int)((1 - t) * (1 - t) * 30);
+            Radar.round(g, x - 1, y - 1, 302, 202, accent);
+            Radar.round(g, x, y, 300, 200, 0xFF101016);
+            Radar.round(g, x + 4, y + 4, 78, 192, 0xFF181822);
+            g.text(this.font, "NOVA", x + 30, y + 13, accent, true);
+            for (int i = 0; i < TABS.length; i++) {
+                int ty = y + 34 + i * 22;
+                if (i == tab) Radar.round(g, x + 8, ty, 70, 18, accent);
+                else if (mx >= x + 8 && mx < x + 78 && my >= ty && my < ty + 18) Radar.round(g, x + 8, ty, 70, 18, 0xFF2A2A38);
+                g.text(this.font, TABS[i], x + 15, ty + 5, 0xFFFFFFFF, i == tab);
             }
-            for (Row r : rows) {
-                if (r.has(mx, my)) g.fill(r.x(), r.y(), r.x() + r.w(), r.y() + 16, 0x30FFFFFF);
-                g.text(this.font, r.name(), r.x() + 6, r.y() + 4, 0xFFDDDDDD, false);
-                if (r.on() == null) continue;
-                boolean on = r.on().getAsBoolean();
-                int px = r.x() + r.w() - 22;
-                g.fill(px, r.y() + 4, px + 16, r.y() + 12, on ? ACCENT : 0xFF3A3A46);
-                int knob = on ? px + 9 : px + 1;
-                g.fill(knob, r.y() + 5, knob + 6, r.y() + 11, 0xFFFFFFFF);
+            hits.clear();
+            int ry = y + 8;
+            for (Row r : rows()) {
+                ry = drawRow(g, r, x + 88, ry, 206, mx, my);
+                if (!r.sub().isEmpty() && open.equals(r.name())) {
+                    for (Row child : r.sub()) ry = drawRow(g, child, x + 100, ry, 194, mx, my);
+                }
             }
-            int y = top + 106;
-            for (SusChunkModule.Result r : SusChunkModule.top(5)) {
-                g.text(this.font, String.format("%s  %d, %d  (%.1f)", r.level(), r.chunkX() * 16 + 8, r.chunkZ() * 16 + 8, r.score()), left, y, 0xFFAAAAAA, true);
-                y += 11;
+        }
+
+        private int drawRow(GuiGraphicsExtractor g, Row r, int rx, int ry, int w, int mx, int my) {
+            boolean hover = mx >= rx && mx < rx + w && my >= ry && my < ry + 18;
+            Radar.round(g, rx, ry, w, 18, hover ? 0xFF2A2A38 : 0xFF1C1C27);
+            g.text(this.font, r.name(), rx + 8, ry + 5, 0xFFEEEEEE, false);
+            if (!r.sub().isEmpty()) g.text(this.font, open.equals(r.name()) ? "-" : "+", rx + w - 40, ry + 5, 0xFF9999AA, false);
+            if (r.key() != null) {
+                boolean on = Settings.get(r.key());
+                Radar.round(g, rx + w - 28, ry + 4, 22, 10, on ? Settings.accent() : 0xFF3A3A46);
+                Radar.round(g, rx + w - (on ? 15 : 27), ry + 5, 8, 8, 0xFFFFFFFF);
             }
+            hits.add(new Hit(ry, 18, r));
+            return ry + 20;
         }
 
         @Override
         public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
-            for (Row r : rows) {
-                if (event.button() == 0 || event.button() == 1) {
-                    if (r.has(event.x(), event.y())) {
-                        r.click().run();
-                        return true;
-                    }
+            double mx = event.x(), my = event.y();
+            for (int i = 0; i < TABS.length; i++) {
+                int ty = y + 34 + i * 22;
+                if (mx >= x + 8 && mx < x + 78 && my >= ty && my < ty + 18) {
+                    tab = i;
+                    open = "";
+                    return true;
                 }
+            }
+            for (Hit h : List.copyOf(hits)) {
+                if (mx < x + 88 || mx > x + 294 || my < h.y() || my >= h.y() + h.h()) continue;
+                Row r = h.row();
+                // right click, or clicking the +/- sign, opens the dropdown
+                if (!r.sub().isEmpty() && (event.button() == 1 || mx >= x + 248 && mx < x + 264)) {
+                    open = open.equals(r.name()) ? "" : r.name();
+                } else {
+                    r.click().run();
+                }
+                return true;
             }
             return super.mouseClicked(event, doubleClick);
         }
@@ -583,9 +711,10 @@ implements ClientModInitializer {
     }
 
     private static final class PickScreen extends Screen {
-        private static final int SHOWN = 10;
+        private static final int SHOWN = 7;
         private final List<Block> matches = new ArrayList<>();
         private String query = "";
+        private Block editing;
         private int scroll;
 
         PickScreen() {
@@ -600,7 +729,7 @@ implements ClientModInitializer {
             this.setInitialFocus(box);
             this.addRenderableWidget(Button.builder(Component.literal("Back"),
                     b -> this.minecraft.gui.setScreen(new MenuScreen()))
-                    .bounds(this.width / 2 - 40, 50 + SHOWN * 15, 80, 20).build());
+                    .bounds(this.width / 2 - 40, 48 + SHOWN * 18, 80, 20).build());
             filter(query);
         }
 
@@ -618,21 +747,43 @@ implements ClientModInitializer {
         @Override
         public void extractRenderState(GuiGraphicsExtractor g, int mx, int my, float delta) {
             super.extractRenderState(g, mx, my, delta);
-            g.text(this.font, "Click a block to turn its ESP on or off", this.width / 2 - 100, 10, 0xFFFFFFFF, true);
-            for (int i = 0; i < SHOWN && scroll + i < matches.size(); i++) {
-                Block b = matches.get(scroll + i);
+            int left = this.width / 2 - 100;
+            g.text(this.font, "Click a block to toggle it, click its square for color", left - 20, 10, 0xFFFFFFFF, true);
+            for (int n = 0; n < SHOWN && scroll + n < matches.size(); n++) {
+                Block b = matches.get(scroll + n);
                 boolean on = Picked.BLOCKS.contains(b);
-                int y = 46 + i * 15;
-                g.fill(this.width / 2 - 100, y, this.width / 2 + 100, y + 14, on ? 0xE64C3391 : 0xE6121218);
-                g.text(this.font, Picked.id(b).replace("minecraft:", ""), this.width / 2 - 94, y + 3, 0xFFFFFFFF, false);
+                int y = 46 + n * 18;
+                Radar.round(g, left, y, 200, 17, on ? 0xE64C3391 : 0xE6181822);
+                // some blocks (like wall torches) have no item, so they get no icon
+                if (b.asItem() != Items.AIR) g.item(new ItemStack(b), left + 3, y);
+                g.text(this.font, Picked.id(b).replace("minecraft:", ""), left + 24, y + 5, 0xFFFFFFFF, false);
+                Radar.round(g, left + 182, y + 3, 12, 11, 0xFFFFFFFF);
+                Radar.round(g, left + 183, y + 4, 10, 9, Picked.color(b));
+            }
+            if (editing != null) {
+                int y = 74 + SHOWN * 18;
+                g.text(this.font, "Color for " + Picked.id(editing).replace("minecraft:", ""), left, y, 0xFFFFFFFF, true);
+                for (int c = 0; c < Picked.PALETTE.length; c++) {
+                    Radar.round(g, left + c * 18, y + 12, 16, 16, Picked.PALETTE[c]);
+                }
+                g.text(this.font, "Reset", left + 184, y + 16, 0xFFAAAAAA, true);
             }
         }
 
         @Override
         public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
-            int i = (int)Math.floor((event.y() - 46) / 15);
-            if (Math.abs(event.x() - this.width / 2) <= 100 && i >= 0 && i < SHOWN && scroll + i < matches.size()) {
-                Picked.toggle(matches.get(scroll + i));
+            double dx = event.x() - (this.width / 2 - 100);
+            int n = (int)Math.floor((event.y() - 46) / 18);
+            if (dx >= 0 && dx < 200 && n >= 0 && n < SHOWN && scroll + n < matches.size()) {
+                Block b = matches.get(scroll + n);
+                if (dx >= 178) editing = b;
+                else Picked.toggle(b);
+                return true;
+            }
+            double py = event.y() - (86 + SHOWN * 18);
+            if (editing != null && py >= 0 && py < 16 && dx >= 0 && dx < 215) {
+                int c = (int)(dx / 18);
+                Picked.setColor(editing, c < Picked.PALETTE.length ? c : -1);
                 return true;
             }
             return super.mouseClicked(event, doubleClick);
@@ -681,13 +832,63 @@ implements ClientModInitializer {
     }
 
     public static final class Settings {
-        public static boolean susChunk = true;
-        public static boolean fullbright = false;
-        public static boolean esp = false;
-        public static boolean storageEsp = false;
-        public static boolean tracers = false;
-        public static boolean chunkBoxes = true;
-        public static boolean waypoints = true;
-        public static boolean radar = true;
+        public static final String[] THEMES = {"Violet", "Ocean", "Crimson", "Mint", "Rainbow"};
+        private static final int[] COLORS = {0xFF8B5CF6, 0xFF2F8CFF, 0xFFE5484D, 0xFF2FBF8F};
+        static final Properties P = new Properties();
+        public static boolean susChunk, fullbright, esp, storageEsp, tracers, chunkBoxes, waypoints, radar, lights, names, chunkLabels, hud;
+        public static int theme = 0, range = 8;
+
+        static int accent() {
+            if (theme < COLORS.length) return COLORS[theme];
+            return 0xFF000000 | java.awt.Color.HSBtoRGB(System.currentTimeMillis() % 4000 / 4000f, 0.65f, 1f);
+        }
+
+        static boolean get(String key) {
+            return Boolean.parseBoolean(P.getProperty(key));
+        }
+
+        static void flip(String key) {
+            P.setProperty(key, String.valueOf(!get(key)));
+            apply();
+            save();
+            Visuals.reset();
+        }
+
+        private static void apply() {
+            susChunk = get("susChunk"); fullbright = get("fullbright"); esp = get("esp");
+            storageEsp = get("storageEsp"); tracers = get("tracers"); chunkBoxes = get("chunkBoxes");
+            waypoints = get("waypoints"); radar = get("radar"); lights = get("lights");
+            names = get("names"); chunkLabels = get("chunkLabels"); hud = get("hud");
+        }
+
+        private static Path file() {
+            return FabricLoader.getInstance().getConfigDir().resolve("nova_settings.properties");
+        }
+
+        static void load() {
+            for (String k : new String[]{"susChunk", "chunkBoxes", "chunkLabels", "waypoints", "radar", "names", "hud"}) {
+                P.setProperty(k, "true");
+            }
+            try {
+                if (Files.exists(file())) {
+                    try (var in = Files.newInputStream(file())) { P.load(in); }
+                }
+                theme = Math.floorMod(Integer.parseInt(P.getProperty("theme", "0")), THEMES.length);
+                range = Integer.parseInt(P.getProperty("range", "8"));
+            } catch (IOException | NumberFormatException e) {
+                LOG.warn("[Nova] could not load settings", e);
+            }
+            apply();
+        }
+
+        static void save() {
+            P.setProperty("theme", String.valueOf(theme));
+            P.setProperty("range", String.valueOf(range));
+            try (var out = Files.newOutputStream(file())) {
+                P.store(out, "Nova");
+            } catch (IOException e) {
+                LOG.warn("[Nova] could not save settings", e);
+            }
+        }
     }
 }
