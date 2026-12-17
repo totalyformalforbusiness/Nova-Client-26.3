@@ -6,7 +6,6 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
-import net.minecraft.network.chat.Component;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.Block;
@@ -22,6 +21,9 @@ import net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -42,6 +44,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public class NovaClient implements ClientModInitializer {
     public static final String NAME = "Nova Client";
     public static final String VERSION = "0.1.0";
+    public static final Logger LOGGER = LoggerFactory.getLogger("Nova");
 
     @Override
     public void onInitializeClient() {
@@ -228,10 +231,10 @@ public class NovaClient implements ClientModInitializer {
             Result prev = RESULTS.put(key(cx, cz), new Result(cx, cz, score, level, s, center));
 
             boolean crossed = score >= notifyThreshold && (prev == null || prev.score() < notifyThreshold);
-            if (chatNotify && crossed && mc.player != null) {
-                mc.gui.chat.addClientSystemMessage(Component.literal(String.format(
+            if (chatNotify && crossed) {
+                LOGGER.info(String.format(
                         "[Nova] %s chunk (%d, %d) score %.0f  storage:%d beds:%d lights:%d",
-                        level, cx, cz, score, s.storage, s.beds, s.undergroundLight)));
+                        level, cx, cz, score, s.storage, s.beds, s.undergroundLight));
             }
         }
 
