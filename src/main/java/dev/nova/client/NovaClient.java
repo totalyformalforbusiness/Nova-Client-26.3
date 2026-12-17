@@ -279,7 +279,7 @@ implements ClientModInitializer {
         }
 
         public static String title(double s) {
-            return s >= 28.0 ? "VERY LIKELY BASE" : s >= 20.0 ? "LIKELY BASE" : s >= 12.0 ? "SUSPICIOUS" : "LOW";
+            return s >= 28.0 ? "VERY LIKELY BASE" : s >= 20.0 ? "LIKELY BASE" : s >= 12.0 ? "SUSPICIOUS" : "MILD";
         }
 
         public static List<Result> top(int n) {
@@ -363,7 +363,7 @@ implements ClientModInitializer {
                             boolean light = Settings.lights && isLight(block, state.getLightEmission());
                             int color = light && !(Settings.storageEsp && Picked.BLOCKS.contains(block)) ? 0xFFFFE066 : Picked.color(block);
                             out.add(new StorageEntry(new BlockPos(cx * 16 + x, baseY + y, cz * 16 + z),
-                                    color, 0x35000000 | color & 0xFFFFFF));
+                                    color, 0x35000000 | color & 0xFFFFFF, Picked.id(block).replace("minecraft:", "")));
                         }
                     }
                 }
@@ -388,8 +388,16 @@ implements ClientModInitializer {
             Gizmos.billboardText(t, at, TextGizmo.Style.forColorAndCentered(color).withScale(scale)).setAlwaysOnTop();
         }
 
+        // strong box: thick outline + bright pulsing fill, always on top of walls
         private static void box(AABB box, int color) {
-            Gizmos.cuboid(box, GizmoStyle.strokeAndFill(color, 2.0f, 0x30000000 | color & 0xFFFFFF)).setAlwaysOnTop();
+            double pulse = 0.8 + 0.2 * Math.sin(System.currentTimeMillis() / 180.0);
+            int alpha = (int)(Settings.fillA() * pulse);
+            int rgb = color & 0xFFFFFF;
+            Gizmos.cuboid(box, GizmoStyle.strokeAndFill(0xFF000000 | rgb, Settings.lineW(), alpha << 24 | rgb)).setAlwaysOnTop();
+        }
+
+        private static void line(Vec3 a, Vec3 b, int color, float width) {
+            Gizmos.line(a, b, 0xFF000000 | color & 0xFFFFFF, width).setAlwaysOnTop();
         }
 
         private static void render() {
@@ -399,11 +407,24 @@ implements ClientModInitializer {
             // interpolate between ticks so nothing stutters when you jump or move
             float pt = mc.getDeltaTracker().getGameTimeDeltaPartialTick(true);
             int accent = Settings.accent();
+            BlockPos pp = player.blockPosition();
+            Vec3 start = player.getEyePosition(pt).add(player.getViewVector(pt).scale(1.0)).add(0, -0.25, 0);
+            float lw = Settings.lineW();
+
             if (Settings.storageEsp || Settings.lights) {
-                int drawn = 0;
-                for (List<StorageEntry> list : FOUND.values()) for (StorageEntry e : list) {
-                    if (drawn++ >= 3000) break;
-                    box(new AABB(e.pos()), e.stroke());
+                List<StorageEntry> all = new ArrayList<>();
+                for (List<StorageEntry> list : FOUND.values()) all.addAll(list);
+                all.sort(Comparator.comparingDouble((StorageEntry e) -> e.pos().distSqr(pp)));
+                int n = 0;
+                for (StorageEntry e : all) {
+                    if (n >= 1500) break;
+                    Vec3 c = Vec3.atCenterOf(e.pos());
+                    box(new AABB(e.pos()).inflate(0.03), e.stroke());
+                    if (Settings.blockTracers && n < 64) line(start, c, e.stroke(), lw * 0.6f);
+                    if (n < 20) {
+                        text(e.name() + " " + (int)Math.sqrt(e.pos().distSqr(pp)) + "m", c.add(0, 1.1, 0), 0xFFFFFFFF, 0.8f);
+                    }
+                    n++;
                 }
             }
             if (Settings.chunkBoxes) {
@@ -413,39 +434,45 @@ implements ClientModInitializer {
                     double x = r.chunkX() * 16, z = r.chunkZ() * 16;
                     // fixed height band, so jumping does not move the box
                     double y = Math.floor(player.getY() / 32.0) * 32.0;
-                    Gizmos.cuboid(new AABB(x, y, z, x + 16, y + 32, z + 16), GizmoStyle.stroke(color, 2.0f)).setAlwaysOnTop();
+                    Gizmos.cuboid(new AABB(x, y, z, x + 16, y + 32, z + 16), GizmoStyle.stroke(0xFF000000 | color & 0xFFFFFF, lw)).setAlwaysOnTop();
+                    // tall beam through the middle so you can see it from far away
+                    line(new Vec3(x + 8, -64, z + 8), new Vec3(x + 8, 320, z + 8), color, lw);
+                    if (Settings.blockTracers) line(start, new Vec3(x + 8, y + 16, z + 8), color, lw * 0.6f);
                     if (!Settings.chunkLabels) continue;
                     Vec3 at = new Vec3(x + 8, y + 22, z + 8);
-                    text(SusChunkModule.title(r.score()), at, color, 0.9f);
+                    int dist = (int)Math.sqrt(Math.pow(x + 8 - player.getX(), 2) + Math.pow(z + 8 - player.getZ(), 2));
+                    text(SusChunkModule.title(r.score()) + "  " + dist + "m", at, color, 1.6f);
                     text(String.format("score %.1f | storage %d | furnaces %d | hoppers %d | beds %d",
-                            r.score(), r.storage(), r.furnaces(), r.hoppers(), r.beds()), at.add(0, -1.6, 0), 0xFFFFFFFF, 0.5f);
+                            r.score(), r.storage(), r.furnaces(), r.hoppers(), r.beds()), at.add(0, -1.8, 0), 0xFFFFFFFF, 0.9f);
                 }
             }
-            Vec3 start = player.getEyePosition(pt).add(player.getViewVector(pt).scale(1.0));
             for (AbstractClientPlayer other : mc.level.players()) {
                 if (other == player) continue;
                 Vec3 p = other.getPosition(pt);
                 if (Settings.esp) {
-                    box(new AABB(p.x - 0.4, p.y, p.z - 0.4, p.x + 0.4, p.y + other.getBbHeight() + 0.1, p.z + 0.4), accent);
+                    box(new AABB(p.x - 0.45, p.y - 0.05, p.z - 0.45, p.x + 0.45, p.y + other.getBbHeight() + 0.1, p.z + 0.45), accent);
                     if (Settings.names) {
-                        text(other.getName().getString() + "  " + (int)player.distanceTo(other) + "m  " + (int)other.getHealth() + " hp",
-                                p.add(0, other.getBbHeight() + 0.6, 0), 0xFFFFFFFF, 0.6f);
+                        int hp = (int)other.getHealth();
+                        int hpColor = hp >= 14 ? 0xFF55FF55 : hp >= 7 ? 0xFFFFDD55 : 0xFFFF5555;
+                        Vec3 tag = p.add(0, other.getBbHeight() + 0.7, 0);
+                        text(other.getName().getString(), tag.add(0, 0.35, 0), 0xFFFFFFFF, 1.0f);
+                        text((int)player.distanceTo(other) + "m   " + hp + " hp", tag, hpColor, 0.8f);
                     }
                 }
-                if (Settings.tracers) Gizmos.line(start, p.add(0, other.getBbHeight() / 2, 0), accent, 1.5f).setAlwaysOnTop();
+                if (Settings.tracers) line(start, p.add(0, other.getBbHeight() / 2, 0), accent, lw);
             }
             if (Settings.waypoints) {
                 for (BlockPos wp : Waypoints.LIST) {
                     Vec3 c = Vec3.atCenterOf(wp);
                     box(new AABB(wp), 0xFF00E5FF);
-                    Gizmos.line(c, c.add(0, 40, 0), 0xFF00E5FF, 2.0f).setAlwaysOnTop();
-                    text((int)Math.sqrt(player.blockPosition().distSqr(wp)) + "m", c.add(0, 1.5, 0), 0xFF00E5FF, 0.8f);
-                    if (Settings.tracers) Gizmos.line(start, c, 0xFF00E5FF, 1.5f).setAlwaysOnTop();
+                    line(c, c.add(0, 40, 0), 0xFF00E5FF, lw);
+                    text((int)Math.sqrt(pp.distSqr(wp)) + "m", c.add(0, 1.5, 0), 0xFF00E5FF, 1.0f);
+                    if (Settings.tracers) line(start, c, 0xFF00E5FF, lw * 0.6f);
                 }
             }
         }
 
-        record StorageEntry(BlockPos pos, int stroke, int fill) {
+        record StorageEntry(BlockPos pos, int stroke, int fill, String name) {
         }
     }
 
@@ -663,15 +690,23 @@ implements ClientModInitializer {
             return new int[]{(int)(w / 2.0 + rel.dot(right) * f / depth), (int)(h / 2.0 - rel.dot(up) * f / depth)};
         }
 
+        // bold screen marker: filled square, thick border, label on a dark background
         private static void mark(Minecraft mc, GuiGraphicsExtractor g, Vec3 at, int color, String label, float pt) {
             int[] p = project(mc, g, at, pt);
             if (p == null) return;
             int x = p[0], y = p[1];
-            g.fill(x - 4, y - 4, x + 4, y - 3, color);
-            g.fill(x - 4, y + 3, x + 4, y + 4, color);
-            g.fill(x - 4, y - 3, x - 3, y + 3, color);
-            g.fill(x + 3, y - 3, x + 4, y + 3, color);
-            if (label != null) g.text(mc.font, label, x - mc.font.width(label) / 2, y - 14, color, true);
+            int rgb = color & 0xFFFFFF;
+            int c = 0xFF000000 | rgb;
+            g.fill(x - 5, y - 5, x + 5, y + 5, 0x66000000 | rgb);
+            g.fill(x - 5, y - 5, x + 5, y - 3, c);
+            g.fill(x - 5, y + 3, x + 5, y + 5, c);
+            g.fill(x - 5, y - 3, x - 3, y + 3, c);
+            g.fill(x + 3, y - 3, x + 5, y + 3, c);
+            if (label != null) {
+                int lw = mc.font.width(label);
+                g.fill(x - lw / 2 - 2, y - 18, x + lw / 2 + 2, y - 7, 0xAA000000);
+                g.text(mc.font, label, x - lw / 2, y - 16, c, true);
+            }
         }
 
         static void overlay(GuiGraphicsExtractor g) {
@@ -753,7 +788,9 @@ implements ClientModInitializer {
                     row("Tracers", "tracers"),
                     row("Block ESP", "storageEsp",
                             action("Pick blocks...", () -> this.minecraft.gui.setScreen(new PickScreen())),
+                            row("Block tracers", "blockTracers"),
                             action("Range: " + Settings.range + " chunks", () -> { Settings.range = Settings.range >= 12 ? 4 : Settings.range + 4; Settings.save(); Visuals.reset(); })),
+                    action("ESP strength: " + Settings.POWER[Settings.power], () -> { Settings.power = (Settings.power + 1) % Settings.POWER.length; Settings.save(); }),
                     row("Screen markers", "overlay"),
                     row("HUD", "hud", row("Radar", "radar")));
             if (tab == 1) return List.of(
@@ -983,10 +1020,20 @@ implements ClientModInitializer {
 
     public static final class Settings {
         public static final String[] THEMES = {"Violet", "Ocean", "Crimson", "Mint", "Rainbow"};
+        public static final String[] POWER = {"Normal", "Strong", "Max"};
         private static final int[] COLORS = {0xFF8B5CF6, 0xFF2F8CFF, 0xFFE5484D, 0xFF2FBF8F};
         static final Properties P = new Properties();
-        public static boolean susChunk, fullbright, esp, storageEsp, tracers, chunkBoxes, waypoints, radar, lights, names, chunkLabels, hud, geode, sprint, zoom, fps, alert, info, overlay;
-        public static int theme = 0, range = 8, sens = 12;
+        public static boolean susChunk, fullbright, esp, storageEsp, tracers, chunkBoxes, waypoints, radar, lights, names, chunkLabels, hud, geode, sprint, zoom, fps, alert, info, overlay, blockTracers;
+        public static int theme = 0, range = 8, sens = 6, power = 2;
+
+        // outline thickness and fill opacity for every ESP box
+        static float lineW() {
+            return power == 0 ? 2.5f : power == 1 ? 4f : 6f;
+        }
+
+        static int fillA() {
+            return power == 0 ? 0x45 : power == 1 ? 0x78 : 0xA8;
+        }
 
         static int accent() {
             if (theme < COLORS.length) return COLORS[theme];
@@ -1011,6 +1058,7 @@ implements ClientModInitializer {
             names = get("names"); chunkLabels = get("chunkLabels"); hud = get("hud");
             geode = get("geode"); sprint = get("sprint"); zoom = get("zoom"); fps = get("fps");
             alert = get("alert"); info = get("info"); overlay = get("overlay");
+            blockTracers = get("blockTracers");
         }
 
         private static Path file() {
@@ -1027,7 +1075,8 @@ implements ClientModInitializer {
                 }
                 theme = Math.floorMod(Integer.parseInt(P.getProperty("theme", "0")), THEMES.length);
                 range = Integer.parseInt(P.getProperty("range", "8"));
-                sens = Integer.parseInt(P.getProperty("sens", "12"));
+                sens = Integer.parseInt(P.getProperty("sens", "6"));
+                power = Math.floorMod(Integer.parseInt(P.getProperty("power", "2")), POWER.length);
             } catch (IOException | NumberFormatException e) {
                 LOG.warn("[Nova] could not load settings", e);
             }
@@ -1038,6 +1087,7 @@ implements ClientModInitializer {
             P.setProperty("theme", String.valueOf(theme));
             P.setProperty("range", String.valueOf(range));
             P.setProperty("sens", String.valueOf(sens));
+            P.setProperty("power", String.valueOf(power));
             try (var out = Files.newOutputStream(file())) {
                 P.store(out, "Nova");
             } catch (IOException e) {
