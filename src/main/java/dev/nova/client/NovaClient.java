@@ -81,6 +81,7 @@ implements ClientModInitializer {
         SusChunkModule.init();
         Visuals.init();
         Radar.init();
+        Extras.init();
         LOG.info("[Nova] loaded");
     }
 
@@ -210,8 +211,8 @@ implements ClientModInitializer {
 
     public static final class SusChunkModule {
         private static final double ALERT_THRESHOLD = 12.0;
-        private static final int CHUNKS_PER_TICK = 4;
-        private static final ConcurrentLinkedQueue<LevelChunk> QUEUE = new ConcurrentLinkedQueue();
+        private static ClientLevel seen;
+        private static int cursor;
         private static final Map<Long, Result> RESULTS = new ConcurrentHashMap<Long, Result>();
         private static final Map<Long, Boolean> ALERTED = new ConcurrentHashMap<Long, Boolean>();
 
@@ -219,19 +220,23 @@ implements ClientModInitializer {
         }
 
         public static void init() {
-            ClientChunkEvents.CHUNK_LOAD.register((level, chunk) -> {
-                if (Settings.susChunk) {
-                    QUEUE.add(chunk);
-                }
-            });
             ClientTickEvents.END_CLIENT_TICK.register(client -> {
-                LevelChunk chunk;
-                if (client.player == null || !Settings.susChunk) {
-                    QUEUE.clear();
-                    return;
+                if (client.level != seen) {
+                    seen = client.level;
+                    RESULTS.clear();
+                    ALERTED.clear();
+                    Extras.GEODES.clear();
                 }
-                for (int i = 0; i < 4 && (chunk = QUEUE.poll()) != null; ++i) {
-                    SusChunkModule.scan(chunk);
+                if (client.player == null || client.level == null || !(Settings.susChunk || Settings.geode)) return;
+                int width = 17;
+                for (int i = 0; i < 4; i++) {
+                    int n = cursor++ % (width * width);
+                    LevelChunk chunk = client.level.getChunkSource().getChunkNow(
+                            (client.player.blockPosition().getX() >> 4) + n % width - 8,
+                            (client.player.blockPosition().getZ() >> 4) + n / width - 8);
+                    if (chunk == null) continue;
+                    if (Settings.susChunk) scan(chunk);
+                    if (Settings.geode) Extras.geode(chunk);
                 }
             });
         }
@@ -267,7 +272,7 @@ implements ClientModInitializer {
             int cz = chunk.getPos().z();
             Result r = new Result(cx, cz, sc.score(), sc.level(), sc.storage, sc.furnaces, sc.hoppers, sc.beds);
             RESULTS.put(NovaClient.key(cx, cz), r);
-            if (r.score() >= 12.0 && ALERTED.putIfAbsent(NovaClient.key(cx, cz), true) == null) {
+            if (r.score() >= Settings.sens && ALERTED.putIfAbsent(NovaClient.key(cx, cz), true) == null) {
                 LOG.info(String.format("[Nova] %s chunk at block (%d, %d): score %.1f (storage %d, furnaces %d, hoppers %d, beds %d)", r.level(), cx * 16 + 8, cz * 16 + 8, r.score(), r.storage(), r.furnaces(), r.hoppers(), r.beds()));
                 SusChunkModule.append(r);
             }
@@ -301,8 +306,8 @@ implements ClientModInitializer {
         }
     }
 
-    private static final class Visuals {
-        private static final Map<Long, List<StorageEntry>> FOUND = new ConcurrentHashMap<>();
+    static final class Visuals {
+        static final Map<Long, List<StorageEntry>> FOUND = new ConcurrentHashMap<>();
         private static int RADIUS = 8;
         private static int cursor = 0;
         private static ClientLevel lastLevel;
@@ -403,7 +408,7 @@ implements ClientModInitializer {
             }
             if (Settings.chunkBoxes) {
                 for (SusChunkModule.Result r : SusChunkModule.top(10)) {
-                    if (r.score() < 12.0) continue;
+                    if (r.score() < Settings.sens) continue;
                     int color = r.score() >= 28.0 ? 0xFFFF2D2D : r.score() >= 20.0 ? 0xFFFF7A18 : 0xFFFFD23F;
                     double x = r.chunkX() * 16, z = r.chunkZ() * 16;
                     // fixed height band, so jumping does not move the box
@@ -440,7 +445,7 @@ implements ClientModInitializer {
             }
         }
 
-        private record StorageEntry(BlockPos pos, int stroke, int fill) {
+        record StorageEntry(BlockPos pos, int stroke, int fill) {
         }
     }
 
@@ -486,6 +491,7 @@ implements ClientModInitializer {
                 BlockPos b = m.player.blockPosition();
                 g.text(f, "XYZ " + b.getX() + " " + b.getY() + " " + b.getZ(), 6, y + 18, 0xFFCCCCCC, true);
             }
+            Extras.overlay(g);
             if (!Settings.radar) {
                 return;
             }
@@ -508,7 +514,7 @@ implements ClientModInitializer {
             double px = mc.player.getX();
             double pz = mc.player.getZ();
             for (SusChunkModule.Result r : SusChunkModule.top(10)) {
-                if (r.score() < 12.0) continue;
+                if (r.score() < Settings.sens) continue;
                 int color = r.score() >= 20.0 ? -53200 : -24528;
                 Radar.dot(g, cx, cy, half, ((double)(r.chunkX() * 16 + 8) - px) * 0.25, ((double)(r.chunkZ() * 16 + 8) - pz) * 0.25, color);
             }
@@ -583,12 +589,145 @@ implements ClientModInitializer {
         }
     }
 
+    private static final class Extras {
+        static final Map<Long, Geode> GEODES = new ConcurrentHashMap<>();
+        private static KeyMapping zoomKey;
+        private static int oldFov = -1;
+
+        record Geode(BlockPos pos, int clusters, int budding) {}
+
+        static void init() {
+            zoomKey = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.nova.zoom", InputConstants.Type.KEYBOARD, 6, KeyMapping.Category.MISC));
+            ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+                if (mc.player == null) return;
+                if (Settings.sprint && mc.options.keyUp.isDown()) mc.player.setSprinting(true);
+                boolean zoom = Settings.zoom && zoomKey.isDown();
+                if (zoom && oldFov < 0) {
+                    oldFov = mc.options.fov().get();
+                    mc.options.fov().set(30);
+                } else if (!zoom && oldFov >= 0) {
+                    mc.options.fov().set(oldFov);
+                    oldFov = -1;
+                }
+                // remember the old values so turning the booster off restores them
+                boolean saved = Settings.P.getProperty("oldDistance") != null;
+                if (Settings.fps && !saved) {
+                    Settings.P.setProperty("oldDistance", String.valueOf(mc.options.renderDistance().get()));
+                    Settings.P.setProperty("oldShadows", String.valueOf(mc.options.entityShadows().get()));
+                    mc.options.renderDistance().set(Math.min(8, mc.options.renderDistance().get()));
+                    mc.options.entityShadows().set(false);
+                    Settings.save();
+                } else if (!Settings.fps && saved) {
+                    mc.options.renderDistance().set(Integer.parseInt(Settings.P.getProperty("oldDistance")));
+                    mc.options.entityShadows().set(Boolean.parseBoolean(Settings.P.getProperty("oldShadows")));
+                    Settings.P.remove("oldDistance");
+                    Settings.P.remove("oldShadows");
+                    Settings.save();
+                }
+            });
+        }
+
+        static void geode(LevelChunk chunk) {
+            int clusters = 0, budding = 0;
+            long sx = 0, sy = 0, sz = 0;
+            LevelChunkSection[] sections = chunk.getSections();
+            for (int i = 0; i < sections.length; i++) {
+                LevelChunkSection sec = sections[i];
+                if (sec == null || sec.hasOnlyAir() || !sec.maybeHas(st -> Picked.id(st.getBlock()).contains("amethyst"))) continue;
+                for (int x = 0; x < 16; x++) for (int y = 0; y < 16; y++) for (int z = 0; z < 16; z++) {
+                    String id = Picked.id(sec.getBlockState(x, y, z).getBlock());
+                    if (id.equals("minecraft:budding_amethyst")) budding++;
+                    if (!id.equals("minecraft:amethyst_cluster")) continue;
+                    clusters++;
+                    sx += chunk.getPos().x() * 16 + x;
+                    sy += (chunk.getMinSectionY() + i) * 16 + y;
+                    sz += chunk.getPos().z() * 16 + z;
+                }
+            }
+            long key = NovaClient.key(chunk.getPos().x(), chunk.getPos().z());
+            if (clusters < 8) GEODES.remove(key);
+            else GEODES.put(key, new Geode(new BlockPos((int)(sx / clusters), (int)(sy / clusters), (int)(sz / clusters)), clusters, budding));
+        }
+
+        // turns a world position into a screen position; null when it is behind you
+        private static int[] project(Minecraft mc, GuiGraphicsExtractor g, Vec3 point, float pt) {
+            Vec3 look = mc.player.getViewVector(pt);
+            Vec3 rel = point.subtract(mc.player.getEyePosition(pt));
+            double depth = rel.dot(look);
+            if (depth < 0.2) return null;
+            double yaw = Math.toRadians(mc.player.getViewYRot(pt));
+            Vec3 right = new Vec3(-Math.cos(yaw), 0, -Math.sin(yaw));
+            Vec3 up = right.cross(look);
+            int w = mc.getWindow().getGuiScaledWidth(), h = mc.getWindow().getGuiScaledHeight();
+            double f = h / 2.0 / Math.tan(Math.toRadians(mc.options.fov().get()) / 2);
+            return new int[]{(int)(w / 2.0 + rel.dot(right) * f / depth), (int)(h / 2.0 - rel.dot(up) * f / depth)};
+        }
+
+        private static void mark(Minecraft mc, GuiGraphicsExtractor g, Vec3 at, int color, String label, float pt) {
+            int[] p = project(mc, g, at, pt);
+            if (p == null) return;
+            int x = p[0], y = p[1];
+            g.fill(x - 4, y - 4, x + 4, y - 3, color);
+            g.fill(x - 4, y + 3, x + 4, y + 4, color);
+            g.fill(x - 4, y - 3, x - 3, y + 3, color);
+            g.fill(x + 3, y - 3, x + 4, y + 3, color);
+            if (label != null) g.text(mc.font, label, x - mc.font.width(label) / 2, y - 14, color, true);
+        }
+
+        static void overlay(GuiGraphicsExtractor g) {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.player == null || mc.level == null) return;
+            float pt = mc.getDeltaTracker().getGameTimeDeltaPartialTick(true);
+            int w = mc.getWindow().getGuiScaledWidth();
+            if (Settings.info) {
+                String info = "FPS " + mc.getFps() + "  |  " + mc.player.getDirection().getName()
+                        + "  |  x8 " + mc.player.blockPosition().getX() * 8 + " " + mc.player.blockPosition().getZ() * 8
+                        + "  |  /8 " + mc.player.blockPosition().getX() / 8 + " " + mc.player.blockPosition().getZ() / 8;
+                g.text(mc.font, info, 6, mc.getWindow().getGuiScaledHeight() - 12, Settings.accent(), true);
+            }
+            int near = 0;
+            for (AbstractClientPlayer o : mc.level.players()) {
+                if (o == mc.player) continue;
+                near++;
+                if (Settings.overlay && Settings.esp) {
+                    mark(mc, g, o.getPosition(pt).add(0, 1, 0), Settings.accent(), o.getName().getString() + " " + (int)mc.player.distanceTo(o) + "m", pt);
+                }
+            }
+            if (Settings.alert && near > 0) {
+                String warn = "! " + near + " player(s) nearby !";
+                g.text(mc.font, warn, (w - mc.font.width(warn)) / 2, 24, 0xFFFF4444, true);
+            }
+            if (Settings.geode) {
+                for (Geode ge : GEODES.values()) {
+                    mark(mc, g, Vec3.atCenterOf(ge.pos()), 0xFFC77DFF, "GEODE " + ge.clusters() + " clusters, " + ge.budding() + " budding", pt);
+                }
+            }
+            if (!Settings.overlay) return;
+            if (Settings.storageEsp || Settings.lights) {
+                int n = 0;
+                for (List<Visuals.StorageEntry> list : Visuals.FOUND.values()) {
+                    for (Visuals.StorageEntry e : list) {
+                        if (n++ >= 400) break;
+                        mark(mc, g, Vec3.atCenterOf(e.pos()), e.stroke(), null, pt);
+                    }
+                }
+            }
+            if (Settings.susChunk && Settings.chunkLabels) {
+                for (SusChunkModule.Result r : SusChunkModule.top(8)) {
+                    if (r.score() < Settings.sens) continue;
+                    mark(mc, g, new Vec3(r.chunkX() * 16 + 8, mc.player.getY() + 1, r.chunkZ() * 16 + 8), 0xFFFF9F1C,
+                            SusChunkModule.title(r.score()) + " " + (int)r.score(), pt);
+                }
+            }
+        }
+    }
+
     private record Row(String name, String key, Runnable click, List<Row> sub) {}
 
     private record Hit(int y, int h, Row row) {}
 
     private static final class MenuScreen extends Screen {
-        private static final String[] TABS = {"Render", "Finder", "Waypoints", "Themes"};
+        private static final String[] TABS = {"Render", "Finder", "Utility", "Waypoints", "Themes"};
         private static int tab = 0;
         private static String open = "";
         private final List<Hit> hits = new ArrayList<>();
@@ -615,11 +754,20 @@ implements ClientModInitializer {
                     row("Block ESP", "storageEsp",
                             action("Pick blocks...", () -> this.minecraft.gui.setScreen(new PickScreen())),
                             action("Range: " + Settings.range + " chunks", () -> { Settings.range = Settings.range >= 12 ? 4 : Settings.range + 4; Settings.save(); Visuals.reset(); })),
+                    row("Screen markers", "overlay"),
                     row("HUD", "hud", row("Radar", "radar")));
             if (tab == 1) return List.of(
-                    row("Sus Chunk", "susChunk", row("Chunk boxes", "chunkBoxes"), row("Chunk titles", "chunkLabels")),
+                    row("Sus Chunk", "susChunk", row("Chunk boxes", "chunkBoxes"), row("Chunk titles", "chunkLabels"),
+                            action("Min score: " + Settings.sens, () -> { Settings.sens = Settings.sens == 6 ? 12 : Settings.sens == 12 ? 20 : 6; Settings.save(); })),
+                    row("Geode Finder", "geode"),
                     row("Artificial Light Finder", "lights"));
             if (tab == 2) return List.of(
+                    row("Auto Sprint", "sprint"),
+                    row("Zoom (hold C)", "zoom"),
+                    row("FPS Booster", "fps"),
+                    row("Player Alert", "alert"),
+                    row("Info HUD", "info"));
+            if (tab == 3) return List.of(
                     row("Show waypoints", "waypoints"),
                     action("Add waypoint here", () -> Waypoints.add(this.minecraft.player.blockPosition())),
                     action("Waypoint on top chunk", () -> {
@@ -654,9 +802,11 @@ implements ClientModInitializer {
                 if (i == tab) Radar.round(g, x + 8, ty, 70, 18, accent);
                 else if (mx >= x + 8 && mx < x + 78 && my >= ty && my < ty + 18) Radar.round(g, x + 8, ty, 70, 18, 0xFF2A2A38);
                 g.text(this.font, TABS[i], x + 15, ty + 5, 0xFFFFFFFF, i == tab);
+                g.fill(x + 10, ty + 5, x + 12, ty + 13, i == tab ? 0xFFFFFFFF : accent);
             }
+            g.text(this.font, "Right-click + rows for options", x + 88, y + 188, 0xFF666677, false);
             hits.clear();
-            int ry = y + 8;
+            int ry = y + 6;
             for (Row r : rows()) {
                 ry = drawRow(g, r, x + 88, ry, 206, mx, my);
                 if (!r.sub().isEmpty() && open.equals(r.name())) {
@@ -835,8 +985,8 @@ implements ClientModInitializer {
         public static final String[] THEMES = {"Violet", "Ocean", "Crimson", "Mint", "Rainbow"};
         private static final int[] COLORS = {0xFF8B5CF6, 0xFF2F8CFF, 0xFFE5484D, 0xFF2FBF8F};
         static final Properties P = new Properties();
-        public static boolean susChunk, fullbright, esp, storageEsp, tracers, chunkBoxes, waypoints, radar, lights, names, chunkLabels, hud;
-        public static int theme = 0, range = 8;
+        public static boolean susChunk, fullbright, esp, storageEsp, tracers, chunkBoxes, waypoints, radar, lights, names, chunkLabels, hud, geode, sprint, zoom, fps, alert, info, overlay;
+        public static int theme = 0, range = 8, sens = 12;
 
         static int accent() {
             if (theme < COLORS.length) return COLORS[theme];
@@ -859,6 +1009,8 @@ implements ClientModInitializer {
             storageEsp = get("storageEsp"); tracers = get("tracers"); chunkBoxes = get("chunkBoxes");
             waypoints = get("waypoints"); radar = get("radar"); lights = get("lights");
             names = get("names"); chunkLabels = get("chunkLabels"); hud = get("hud");
+            geode = get("geode"); sprint = get("sprint"); zoom = get("zoom"); fps = get("fps");
+            alert = get("alert"); info = get("info"); overlay = get("overlay");
         }
 
         private static Path file() {
@@ -866,7 +1018,7 @@ implements ClientModInitializer {
         }
 
         static void load() {
-            for (String k : new String[]{"susChunk", "chunkBoxes", "chunkLabels", "waypoints", "radar", "names", "hud"}) {
+            for (String k : new String[]{"susChunk", "chunkBoxes", "chunkLabels", "waypoints", "radar", "names", "hud", "overlay"}) {
                 P.setProperty(k, "true");
             }
             try {
@@ -875,6 +1027,7 @@ implements ClientModInitializer {
                 }
                 theme = Math.floorMod(Integer.parseInt(P.getProperty("theme", "0")), THEMES.length);
                 range = Integer.parseInt(P.getProperty("range", "8"));
+                sens = Integer.parseInt(P.getProperty("sens", "12"));
             } catch (IOException | NumberFormatException e) {
                 LOG.warn("[Nova] could not load settings", e);
             }
@@ -884,6 +1037,7 @@ implements ClientModInitializer {
         static void save() {
             P.setProperty("theme", String.valueOf(theme));
             P.setProperty("range", String.valueOf(range));
+            P.setProperty("sens", String.valueOf(sens));
             try (var out = Files.newOutputStream(file())) {
                 P.store(out, "Nova");
             } catch (IOException e) {
