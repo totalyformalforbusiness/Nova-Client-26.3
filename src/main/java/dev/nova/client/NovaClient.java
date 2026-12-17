@@ -229,7 +229,7 @@ public class NovaClient implements ClientModInitializer {
 
             boolean crossed = score >= notifyThreshold && (prev == null || prev.score() < notifyThreshold);
             if (chatNotify && crossed && mc.player != null) {
-                mc.gui.getChat().addClientSystemMessage(Component.literal(String.format(
+                mc.gui.chat.addClientSystemMessage(Component.literal(String.format(
                         "[Nova] %s chunk (%d, %d) score %.0f  storage:%d beds:%d lights:%d",
                         level, cx, cz, score, s.storage, s.beds, s.undergroundLight)));
             }
