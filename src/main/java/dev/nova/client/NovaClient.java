@@ -1,129 +1,192 @@
 package dev.nova.client;
 
-import com.mojang.blaze3d.platform.InputConstants;
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientChunkEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
-import net.minecraft.client.KeyMapping;
-import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.GuiGraphicsExtractor;
-import net.minecraft.client.gui.components.Button;
-import net.minecraft.client.gui.screens.Screen;
-import net.minecraft.client.player.LocalPlayer;
-import net.minecraft.network.chat.Component;
-import net.minecraft.resources.Identifier;
-import net.minecraft.world.effect.MobEffectInstance;
-import net.minecraft.world.effect.MobEffects;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.core.BlockPos;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
+import net.minecraft.world.level.block.entity.BarrelBlockEntity;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.ChestBlockEntity;
+import net.minecraft.world.level.block.entity.HopperBlockEntity;
+import net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 
 /**
- * Nova menu: Right Shift opens a screen with a toggle per module.
- * Modules read their flag from NovaMenu.Settings.
- *
- * Hook-in: call NovaMenu.init() once from NovaClient.onInitializeClient().
+ * Nova Client entrypoint plus the Sus Chunk scanner.
+ * The scanner reads only chunk data the server already sends to the client.
  */
-public final class NovaMenu {
+public class NovaClient implements ClientModInitializer {
 
-    /** Module on/off flags. Add one line per new module. */
-    public static final class Settings {
-        public static boolean susChunk = true;
-        public static boolean fullbright = false;
-        public static boolean esp = false;
+    public static final Logger LOG = LoggerFactory.getLogger("Nova");
+
+    @Override
+    public void onInitializeClient() {
+        NovaMenu.init();
+        SusChunkModule.init();
+        LOG.info("[Nova] loaded");
     }
 
-    private static KeyMapping openKey;
+    // ------------------------------------------------------------------
+    // Scoring (no Minecraft types, easy to tune)
+    // ------------------------------------------------------------------
+    public static final class SusScore {
+        public int storage;   // chests, barrels, shulker boxes
+        public int furnaces;
+        public int hoppers;
+        public int beds;
 
-    private NovaMenu() {}
+        /** Square-root diminishing returns so one huge farm does not swamp everything. */
+        public double score() {
+            double s = 3.0 * Math.sqrt(storage)
+                    + 2.0 * Math.sqrt(furnaces)
+                    + 2.0 * Math.sqrt(beds)
+                    + 1.0 * Math.sqrt(hoppers);
+            int kinds = (storage > 0 ? 1 : 0) + (furnaces > 0 ? 1 : 0)
+                    + (beds > 0 ? 1 : 0) + (hoppers > 0 ? 1 : 0);
+            if (kinds >= 3) s += 4.0; // variety bonus: storage + beds + furnaces together is telling
+            return s;
+        }
 
-    public static void init() {
-        Fullbright.init();
+        public String level() {
+            double s = score();
+            if (s >= 20) return "LIKELY_BASE";
+            if (s >= 12) return "SUSPICIOUS";
+            if (s >= 6) return "MILD";
+            return "CLEAN";
+        }
+    }
 
-        KeyMapping.Category category = KeyMapping.Category.register(
-                Identifier.fromNamespaceAndPath("nova", "nova_client"));
+    // ------------------------------------------------------------------
+    // Sus chunk scanner
+    // ------------------------------------------------------------------
+    public static final class SusChunkModule {
 
-        openKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
-                "key.nova.open_menu",
-                InputConstants.Type.KEYSYM,
-                InputConstants.KEY_RSHIFT,
-                category));
+        public record Result(int chunkX, int chunkZ, double score, String level,
+                             int storage, int furnaces, int hoppers, int beds) {}
 
-        ClientTickEvents.END_CLIENT_TICK.register(client -> {
-            while (openKey.consumeClick()) {
-                if (client.player != null && client.screen == null) {
-                    Minecraft.getInstance().setScreen(new MenuScreen());
+        private static final double ALERT_THRESHOLD = 12.0;
+        private static final int CHUNKS_PER_TICK = 4;
+
+        private static final ConcurrentLinkedQueue<LevelChunk> QUEUE = new ConcurrentLinkedQueue<>();
+        private static final Map<Long, Result> RESULTS = new ConcurrentHashMap<>();
+        private static final Map<Long, Boolean> ALERTED = new ConcurrentHashMap<>();
+
+        private SusChunkModule() {}
+
+        public static void init() {
+            ClientChunkEvents.CHUNK_LOAD.register((ClientLevel level, LevelChunk chunk) -> {
+                if (NovaMenu.Settings.susChunk) {
+                    QUEUE.add(chunk);
                 }
-            }
-        });
-    }
+            });
 
-    /** Fullbright via a local night vision effect (client-side only, no mixins). */
-    private static final class Fullbright {
-        private static boolean applied = false;
-
-        static void init() {
             ClientTickEvents.END_CLIENT_TICK.register(client -> {
-                LocalPlayer p = client.player;
-                if (p == null) {
-                    applied = false;
+                if (client.player == null) {
+                    QUEUE.clear();
                     return;
                 }
-                if (Settings.fullbright) {
-                    MobEffectInstance cur = p.getEffect(MobEffects.NIGHT_VISION);
-                    if (cur == null || cur.getDuration() <= 220) {
-                        p.addEffect(new MobEffectInstance(MobEffects.NIGHT_VISION, 400, 0, false, false, false));
-                    }
-                    applied = true;
-                } else if (applied) {
-                    p.removeEffect(MobEffects.NIGHT_VISION);
-                    applied = false;
+                if (!NovaMenu.Settings.susChunk) {
+                    QUEUE.clear();
+                    return;
+                }
+                for (int i = 0; i < CHUNKS_PER_TICK; i++) {
+                    LevelChunk chunk = QUEUE.poll();
+                    if (chunk == null) break;
+                    scan(chunk);
                 }
             });
         }
-    }
 
-    /** The menu itself: one toggle button per module. */
-    private static final class MenuScreen extends Screen {
-        private Button susButton;
-        private Button fullbrightButton;
-        private Button espButton;
-
-        MenuScreen() {
-            super(Component.literal("Nova Client"));
+        private static long key(int x, int z) {
+            return ((long) x << 32) | (z & 0xffffffffL);
         }
 
-        private static Component label(String name, boolean on) {
-            return Component.literal(name + ": " + (on ? "ON" : "OFF"));
+        private static void scan(LevelChunk chunk) {
+            SusScore sc = new SusScore();
+
+            // Block entities are cheap and reliable for storage, furnaces and hoppers.
+            for (BlockEntity be : chunk.getBlockEntities().values()) {
+                if (be instanceof ChestBlockEntity
+                        || be instanceof BarrelBlockEntity
+                        || be instanceof ShulkerBoxBlockEntity) {
+                    sc.storage++;
+                } else if (be instanceof AbstractFurnaceBlockEntity) {
+                    sc.furnaces++;
+                } else if (be instanceof HopperBlockEntity) {
+                    sc.hoppers++;
+                }
+            }
+
+            // Beds are plain blocks now, so look for them by tag.
+            // Only walk sections that might contain one; this skips most terrain.
+            int bedBlocks = 0;
+            for (LevelChunkSection section : chunk.getSections()) {
+                if (section == null || section.hasOnlyAir()) continue;
+                if (!section.maybeHas(state -> state.is(BlockTags.BEDS))) continue;
+                for (int x = 0; x < 16; x++) {
+                    for (int y = 0; y < 16; y++) {
+                        for (int z = 0; z < 16; z++) {
+                            if (section.getBlockState(x, y, z).is(BlockTags.BEDS)) bedBlocks++;
+                        }
+                    }
+                }
+            }
+            sc.beds = bedBlocks / 2; // a bed is two blocks
+
+            int cx = chunk.getPos().x();
+            int cz = chunk.getPos().z();
+            Result r = new Result(cx, cz, sc.score(), sc.level(),
+                    sc.storage, sc.furnaces, sc.hoppers, sc.beds);
+            RESULTS.put(key(cx, cz), r);
+
+            if (r.score() >= ALERT_THRESHOLD && ALERTED.putIfAbsent(key(cx, cz), true) == null) {
+                LOG.info(String.format("[Nova] %s chunk at block (%d, %d): score %.1f "
+                                + "(storage %d, furnaces %d, hoppers %d, beds %d)",
+                        r.level(), cx * 16 + 8, cz * 16 + 8, r.score(),
+                        r.storage(), r.furnaces(), r.hoppers(), r.beds()));
+                append(r);
+            }
         }
 
-        @Override
-        protected void init() {
-            int w = 160;
-            int h = 20;
-            int x = this.width / 2 - w / 2;
-            int y = this.height / 2 - 40;
-
-            susButton = Button.builder(label("Sus Chunk", Settings.susChunk), b -> {
-                Settings.susChunk = !Settings.susChunk;
-                b.setMessage(label("Sus Chunk", Settings.susChunk));
-            }).bounds(x, y, w, h).build();
-
-            fullbrightButton = Button.builder(label("Fullbright", Settings.fullbright), b -> {
-                Settings.fullbright = !Settings.fullbright;
-                b.setMessage(label("Fullbright", Settings.fullbright));
-            }).bounds(x, y + 26, w, h).build();
-
-            espButton = Button.builder(label("ESP", Settings.esp), b -> {
-                Settings.esp = !Settings.esp;
-                b.setMessage(label("ESP", Settings.esp));
-            }).bounds(x, y + 52, w, h).build();
-
-            addRenderableWidget(susButton);
-            addRenderableWidget(fullbrightButton);
-            addRenderableWidget(espButton);
+        /** Highest scoring chunks first, for the menu list later. */
+        public static List<Result> top(int n) {
+            List<Result> all = new ArrayList<>(RESULTS.values());
+            all.sort(Comparator.comparingDouble(Result::score).reversed());
+            return all.subList(0, Math.min(n, all.size()));
         }
 
-        @Override
-        public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
-            super.extractRenderState(graphics, mouseX, mouseY, delta);
-            graphics.text(this.font, "Nova Client", this.width / 2 - 30, this.height / 2 - 60, 0xFFFFFFFF, true);
+        private static void append(Result r) {
+            try {
+                Path file = FabricLoader.getInstance().getConfigDir().resolve("nova_suschunk.csv");
+                if (!Files.exists(file)) {
+                    Files.writeString(file, "chunkX,chunkZ,blockX,blockZ,score,level,storage,furnaces,hoppers,beds\n",
+                            StandardOpenOption.CREATE);
+                }
+                String line = String.format("%d,%d,%d,%d,%.1f,%s,%d,%d,%d,%d%n",
+                        r.chunkX(), r.chunkZ(), r.chunkX() * 16 + 8, r.chunkZ() * 16 + 8,
+                        r.score(), r.level(), r.storage(), r.furnaces(), r.hoppers(), r.beds());
+                Files.writeString(file, line, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            } catch (IOException e) {
+                LOG.warn("[Nova] could not save results", e);
+            }
         }
     }
 }
