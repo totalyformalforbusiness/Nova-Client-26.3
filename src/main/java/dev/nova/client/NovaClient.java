@@ -13,7 +13,6 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity;
 import net.minecraft.world.level.block.entity.BarrelBlockEntity;
-import net.minecraft.world.level.block.entity.BedBlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import net.minecraft.world.level.block.entity.DispenserBlockEntity;
@@ -195,8 +194,6 @@ public class NovaClient implements ClientModInitializer {
                     s.storage++;
                 } else if (be instanceof AbstractFurnaceBlockEntity || be instanceof DispenserBlockEntity) {
                     s.workstations++;
-                } else if (be instanceof BedBlockEntity) {
-                    s.beds++;
                 }
             }
 
@@ -219,6 +216,8 @@ public class NovaClient implements ClientModInitializer {
                 }
             }
 
+            s.beds = (s.beds + 1) / 2; // each bed is two blocks
+
             double score = SusScore.score(s);
             ChunkPos cp = chunk.getPos();
             int cx = cp.getMinBlockX() >> 4;
@@ -230,9 +229,9 @@ public class NovaClient implements ClientModInitializer {
 
             boolean crossed = score >= notifyThreshold && (prev == null || prev.score() < notifyThreshold);
             if (chatNotify && crossed && mc.player != null) {
-                mc.player.displayClientMessage(Component.literal(String.format(
+                mc.gui.getChat().addClientSystemMessage(Component.literal(String.format(
                         "[Nova] %s chunk (%d, %d) score %.0f  storage:%d beds:%d lights:%d",
-                        level, cx, cz, score, s.storage, s.beds, s.undergroundLight)), false);
+                        level, cx, cz, score, s.storage, s.beds, s.undergroundLight)));
             }
         }
 
@@ -240,7 +239,8 @@ public class NovaClient implements ClientModInitializer {
         private static boolean interesting(BlockState st) {
             Block b = st.getBlock();
             return st.is(BlockTags.PLANKS) || st.is(BlockTags.WOOL) || st.is(BlockTags.RAILS)
-                    || st.is(BlockTags.IMPERMEABLE) || b == Blocks.BRICKS || b == Blocks.STONE_BRICKS
+                    || st.is(BlockTags.IMPERMEABLE) || st.is(BlockTags.BEDS)
+                    || b == Blocks.BRICKS || b == Blocks.STONE_BRICKS
                     || b == Blocks.TORCH || b == Blocks.WALL_TORCH || b == Blocks.LANTERN
                     || b == Blocks.GLOWSTONE || b == Blocks.SEA_LANTERN || b == Blocks.REDSTONE_LAMP
                     || b == Blocks.REPEATER || b == Blocks.COMPARATOR || b == Blocks.OBSERVER
@@ -249,6 +249,8 @@ public class NovaClient implements ClientModInitializer {
 
         private static void classify(BlockState st, int y, SusScore.Signals s) {
             Block b = st.getBlock();
+
+            if (st.is(BlockTags.BEDS)) { s.beds++; return; } // counts both halves
 
             if (b == Blocks.TORCH || b == Blocks.WALL_TORCH || b == Blocks.LANTERN
                     || b == Blocks.GLOWSTONE || b == Blocks.SEA_LANTERN || b == Blocks.REDSTONE_LAMP) {
