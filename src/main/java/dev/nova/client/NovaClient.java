@@ -6,6 +6,12 @@ import java.util.Set;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.core.registries.BuiltInRegistries;
+import com.mojang.authlib.GameProfile;
+import java.util.UUID;
+import net.minecraft.client.player.RemotePlayer;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.Monster;
 import net.minecraft.world.level.block.Block;
@@ -85,6 +91,7 @@ implements ClientModInitializer {
         Visuals.init();
         Radar.init();
         Extras.init();
+        Freecam.init();
         LOG.info("[Nova] loaded");
     }
 
@@ -196,7 +203,7 @@ implements ClientModInitializer {
                     applied = false;
                     return;
                 }
-                if (Settings.esp) {
+                if (Settings.esp && Settings.get("glow")) {
                     for (AbstractClientPlayer other : client.level.players()) {
                         if (other == client.player) continue;
                         other.setGlowingTag(true);
@@ -213,41 +220,93 @@ implements ClientModInitializer {
     }
 
     public static final class SusChunkModule {
-        private static final double ALERT_THRESHOLD = 12.0;
         private static ClientLevel seen;
         private static int cursor;
+        private static long tickNo;
+        private static final Map<Long, Result> RAW = new ConcurrentHashMap<Long, Result>();
         private static final Map<Long, Result> RESULTS = new ConcurrentHashMap<Long, Result>();
         private static final Map<Long, Boolean> ALERTED = new ConcurrentHashMap<Long, Boolean>();
+        private static final Map<Long, Long> DONE_SUS = new ConcurrentHashMap<Long, Long>();
+        private static final Map<Long, Long> DONE_GEO = new ConcurrentHashMap<Long, Long>();
+        // block categories: 1 workstations, 2 redstone, 3 player-made building blocks, 4 torches and lanterns, 5 village markers
+        private static final Map<Block, Integer> CAT = new java.util.HashMap<Block, Integer>();
 
         private SusChunkModule() {
         }
 
         public static void init() {
             ClientTickEvents.END_CLIENT_TICK.register(client -> {
+                tickNo++;
                 if (client.level != seen) {
                     seen = client.level;
+                    RAW.clear();
                     RESULTS.clear();
                     ALERTED.clear();
+                    DONE_SUS.clear();
+                    DONE_GEO.clear();
                     Extras.GEODES.clear();
                 }
                 if (client.player == null || client.level == null || !(Settings.susChunk || Settings.geode)) return;
-                int width = 17;
-                for (int i = 0; i < 4; i++) {
+                int range = Settings.susRange;
+                int width = range * 2 + 1;
+                int pcx = client.player.blockPosition().getX() >> 4;
+                int pcz = client.player.blockPosition().getZ() >> 4;
+                int scans = 0;
+                for (int i = 0; i < 120 && scans < 3; i++) {
                     int n = cursor++ % (width * width);
-                    LevelChunk chunk = client.level.getChunkSource().getChunkNow(
-                            (client.player.blockPosition().getX() >> 4) + n % width - 8,
-                            (client.player.blockPosition().getZ() >> 4) + n / width - 8);
+                    int cx = pcx + n % width - range;
+                    int cz = pcz + n / width - range;
+                    LevelChunk chunk = client.level.getChunkSource().getChunkNow(cx, cz);
                     if (chunk == null) continue;
-                    if (Settings.susChunk) scan(chunk);
-                    if (Settings.geode) Extras.geode(chunk);
+                    long k = NovaClient.key(cx, cz);
+                    boolean needSus = Settings.susChunk && due(DONE_SUS, k);
+                    boolean needGeo = Settings.geode && due(DONE_GEO, k);
+                    if (!needSus && !needGeo) continue;
+                    if (needSus) {
+                        DONE_SUS.put(k, tickNo);
+                        scan(chunk);
+                    }
+                    if (needGeo) {
+                        DONE_GEO.put(k, tickNo);
+                        Extras.geode(chunk);
+                    }
+                    scans++;
                 }
             });
         }
 
+        // a chunk is scanned once, then again after 30 seconds so new builds show up
+        private static boolean due(Map<Long, Long> m, long k) {
+            Long last = m.get(k);
+            return last == null || tickNo - last > 600;
+        }
+
+        private static void buildCats() {
+            if (!CAT.isEmpty()) return;
+            Set<String> craft = Set.of("crafting_table", "smithing_table", "cartography_table", "fletching_table", "loom", "grindstone",
+                    "stonecutter", "enchanting_table", "anvil", "chipped_anvil", "damaged_anvil", "brewing_stand", "beacon", "jukebox");
+            Set<String> redstone = Set.of("piston", "sticky_piston", "observer", "repeater", "comparator", "redstone_lamp", "note_block",
+                    "daylight_detector", "redstone_block", "target", "tnt");
+            Set<String> lightIds = Set.of("torch", "soul_torch", "wall_torch", "soul_wall_torch", "lantern", "soul_lantern", "campfire", "soul_campfire");
+            Set<String> village = Set.of("bell", "hay_block", "composter");
+            for (Block b : BuiltInRegistries.BLOCK) {
+                String n = Picked.id(b).replace("minecraft:", "");
+                int c = 0;
+                if (craft.contains(n)) c = 1;
+                else if (redstone.contains(n)) c = 2;
+                else if (n.equals("glass") || n.endsWith("_glass") || n.endsWith("_concrete") || n.endsWith("glazed_terracotta") || n.startsWith("quartz_")
+                        || (n.startsWith("polished_") && !n.contains("deepslate") && !n.contains("blackstone") && !n.contains("tuff") && !n.contains("basalt"))) c = 3;
+                else if (lightIds.contains(n)) c = 4;
+                else if (village.contains(n)) c = 5;
+                if (c != 0) CAT.put(b, c);
+            }
+        }
+
         private static void scan(LevelChunk chunk) {
+            buildCats();
             SusScore sc = new SusScore();
             for (BlockEntity be : chunk.getBlockEntities().values()) {
-                if (be instanceof ChestBlockEntity || be instanceof BarrelBlockEntity || be instanceof ShulkerBoxBlockEntity) {
+                if (be instanceof ChestBlockEntity || be instanceof BarrelBlockEntity || be instanceof ShulkerBoxBlockEntity || be instanceof EnderChestBlockEntity) {
                     ++sc.storage;
                     continue;
                 }
@@ -255,17 +314,31 @@ implements ClientModInitializer {
                     ++sc.furnaces;
                     continue;
                 }
-                if (!(be instanceof HopperBlockEntity)) continue;
-                ++sc.hoppers;
+                if (be instanceof HopperBlockEntity) {
+                    ++sc.hoppers;
+                    continue;
+                }
+                if (be instanceof DispenserBlockEntity) ++sc.redstone;
             }
             int bedBlocks = 0;
             for (LevelChunkSection section : chunk.getSections()) {
-                if (section == null || section.hasOnlyAir() || !section.maybeHas(state -> state.is(BlockTags.BEDS))) continue;
+                if (section == null || section.hasOnlyAir() || !section.maybeHas(state -> CAT.containsKey(state.getBlock()) || state.is(BlockTags.BEDS))) continue;
                 for (int x = 0; x < 16; ++x) {
                     for (int y = 0; y < 16; ++y) {
                         for (int z = 0; z < 16; ++z) {
-                            if (!section.getBlockState(x, y, z).is(BlockTags.BEDS)) continue;
-                            ++bedBlocks;
+                            var st = section.getBlockState(x, y, z);
+                            Integer c = CAT.get(st.getBlock());
+                            if (c == null) {
+                                if (st.is(BlockTags.BEDS)) ++bedBlocks;
+                                continue;
+                            }
+                            switch (c) {
+                                case 1: sc.craft++; break;
+                                case 2: sc.redstone++; break;
+                                case 3: sc.built++; break;
+                                case 4: sc.lights++; break;
+                                default: sc.village++; break;
+                            }
                         }
                     }
                 }
@@ -273,26 +346,45 @@ implements ClientModInitializer {
             sc.beds = bedBlocks / 2;
             int cx = chunk.getPos().x();
             int cz = chunk.getPos().z();
-            Result r = new Result(cx, cz, sc.score(), sc.level(), sc.storage, sc.furnaces, sc.hoppers, sc.beds);
-            RESULTS.put(NovaClient.key(cx, cz), r);
-            if (r.score() >= Settings.sens && ALERTED.putIfAbsent(NovaClient.key(cx, cz), true) == null) {
-                LOG.info(String.format("[Nova] %s chunk at block (%d, %d): score %.1f (storage %d, furnaces %d, hoppers %d, beds %d)", r.level(), cx * 16 + 8, cz * 16 + 8, r.score(), r.storage(), r.furnaces(), r.hoppers(), r.beds()));
+            double raw = sc.score();
+            RAW.put(NovaClient.key(cx, cz), new Result(cx, cz, raw, title(raw), sc.storage, sc.furnaces, sc.hoppers, sc.beds, sc.detail()));
+            // big bases spread over several chunks, so neighbors add to each other's score
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dz = -1; dz <= 1; dz++) recompute(cx + dx, cz + dz);
+            }
+            Result r = RESULTS.get(NovaClient.key(cx, cz));
+            if (r != null && r.score() >= Settings.sens && ALERTED.putIfAbsent(NovaClient.key(cx, cz), true) == null) {
+                LOG.info(String.format("[Nova] %s chunk at block (%d, %d): score %.1f (%s)", r.level(), cx * 16 + 8, cz * 16 + 8, r.score(), r.detail()));
                 SusChunkModule.append(r);
             }
+        }
+
+        private static void recompute(int cx, int cz) {
+            Result own = RAW.get(NovaClient.key(cx, cz));
+            if (own == null) return;
+            double s = own.score();
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dz = -1; dz <= 1; dz++) {
+                    if (dx == 0 && dz == 0) continue;
+                    Result nb = RAW.get(NovaClient.key(cx + dx, cz + dz));
+                    if (nb != null) s += 0.35 * nb.score();
+                }
+            }
+            RESULTS.put(NovaClient.key(cx, cz), new Result(cx, cz, s, title(s), own.storage(), own.furnaces(), own.hoppers(), own.beds(), own.detail()));
         }
 
         public static String title(double s) {
             return s >= 28.0 ? "VERY LIKELY BASE" : s >= 20.0 ? "LIKELY BASE" : s >= 12.0 ? "SUSPICIOUS" : s >= 6.0 ? "MILD" : "SOME ACTIVITY";
         }
 
+        public static int count() {
+            return RESULTS.size();
+        }
+
         public static List<Result> top(int n) {
             ArrayList<Result> all = new ArrayList<Result>(RESULTS.values());
             all.sort(Comparator.comparingDouble(Result::score).reversed());
             return all.subList(0, Math.min(n, all.size()));
-        }
-
-        public static int count() {
-            return RESULTS.size();
         }
 
         private static void append(Result r) {
@@ -309,7 +401,7 @@ implements ClientModInitializer {
             }
         }
 
-        public record Result(int chunkX, int chunkZ, double score, String level, int storage, int furnaces, int hoppers, int beds) {
+        public record Result(int chunkX, int chunkZ, double score, String level, int storage, int furnaces, int hoppers, int beds, String detail) {
         }
     }
 
@@ -396,12 +488,20 @@ implements ClientModInitializer {
             Gizmos.billboardText(t, at, TextGizmo.Style.forColorAndCentered(color).withScale(scale)).setAlwaysOnTop();
         }
 
-        // strong box: thick outline + bright pulsing fill, always on top of walls
         private static void box(AABB box, int color) {
-            double pulse = 0.8 + 0.2 * Math.sin(System.currentTimeMillis() / 180.0);
-            int alpha = (int)(Settings.fillA() * pulse);
+            box(box, color, Settings.fillA(), Settings.lineW());
+        }
+
+        // fill 0 = outline only (you can see the skin / block), higher = more see-through color
+        private static void box(AABB box, int color, int fill, float width) {
             int rgb = color & 0xFFFFFF;
-            Gizmos.cuboid(box, GizmoStyle.strokeAndFill(0xFF000000 | rgb, Settings.lineW(), alpha << 24 | rgb)).setAlwaysOnTop();
+            if (fill <= 0) {
+                Gizmos.cuboid(box, GizmoStyle.stroke(0xFF000000 | rgb, width)).setAlwaysOnTop();
+                return;
+            }
+            double pulse = 0.8 + 0.2 * Math.sin(System.currentTimeMillis() / 180.0);
+            int alpha = (int)(fill * pulse);
+            Gizmos.cuboid(box, GizmoStyle.strokeAndFill(0xFF000000 | rgb, width, alpha << 24 | rgb)).setAlwaysOnTop();
         }
 
         private static void line(Vec3 a, Vec3 b, int color, float width) {
@@ -416,13 +516,12 @@ implements ClientModInitializer {
             float pt = mc.getDeltaTracker().getGameTimeDeltaPartialTick(true);
             int accent = Settings.accent();
             BlockPos pp = player.blockPosition();
-            Vec3 look = player.getViewVector(pt);
-            double yaw = Math.toRadians(player.getViewYRot(pt));
-            Vec3 right = new Vec3(-Math.cos(yaw), 0, -Math.sin(yaw));
-            Vec3 up = right.cross(look);
-            // every tracer starts from this one spot: low and centered on your screen
-            Vec3 start = player.getEyePosition(pt).add(look.scale(1.0)).subtract(up.scale(0.6));
+            // every tracer starts at the crosshair (of the camera, so free cam works too)
+            Entity cam = mc.getCameraEntity() != null ? mc.getCameraEntity() : player;
+            Vec3 look = cam.getViewVector(pt);
+            Vec3 start = cam.getEyePosition(pt).add(look.scale(1.0));
             float lw = Settings.lineW();
+            float tw = Settings.widthOf("tracer");
 
             if (Settings.storageEsp || Settings.lights) {
                 List<StorageEntry> all = new ArrayList<>();
@@ -438,7 +537,7 @@ implements ClientModInitializer {
                         if (picks >= 300) continue;
                         Vec3 c = Vec3.atCenterOf(e.pos());
                         if (Settings.blockBoxes) box(new AABB(e.pos()).inflate(0.03), e.stroke());
-                        if (Settings.blockTracers && picks < Settings.tracerCount) line(start, c, e.stroke(), lw * 0.7f);
+                        if (Settings.blockTracers && picks < Settings.tracerCount) line(start, c, e.stroke(), tw);
                         if (picks < 3) {
                             text(e.name() + " " + (int)Math.sqrt(e.pos().distSqr(pp)) + "m", c.add(0, 1.1, 0), 0xFFFFFFFF, 0.8f);
                         }
@@ -446,21 +545,25 @@ implements ClientModInitializer {
                     }
                 }
             }
-            if (Settings.chunkBoxes) {
+            if (Settings.chunkBoxes || Settings.get("chunkTracer")) {
+                int rank = 0;
                 for (SusChunkModule.Result r : SusChunkModule.top(3)) {
                     if (r.score() < Settings.sens) continue;
                     int color = r.score() >= 28.0 ? 0xFFFF2D2D : r.score() >= 20.0 ? 0xFFFF7A18 : r.score() >= 12.0 ? 0xFFFFD23F : 0xFF55CCFF;
                     double x = r.chunkX() * 16, z = r.chunkZ() * 16;
                     // fixed height band, so jumping does not move the box
                     double y = Math.floor(player.getY() / 32.0) * 32.0;
-                    Gizmos.cuboid(new AABB(x, y, z, x + 16, y + 32, z + 16), GizmoStyle.stroke(0xFF000000 | color & 0xFFFFFF, lw * 0.6f)).setAlwaysOnTop();
-                    if (Settings.get("chunkBeam")) line(new Vec3(x + 8, y - 32, z + 8), new Vec3(x + 8, y + 96, z + 8), color, lw * 0.5f);
-                    if (!Settings.chunkLabels) continue;
+                    if (Settings.chunkBoxes) {
+                        Gizmos.cuboid(new AABB(x, y, z, x + 16, y + 32, z + 16), GizmoStyle.stroke(0xFF000000 | color & 0xFFFFFF, lw * 0.6f)).setAlwaysOnTop();
+                        if (Settings.get("chunkBeam")) line(new Vec3(x + 8, y - 32, z + 8), new Vec3(x + 8, y + 96, z + 8), color, lw * 0.5f);
+                    }
+                    if (Settings.get("chunkTracer") && rank == 0) line(start, new Vec3(x + 8, y + 16, z + 8), color, tw);
+                    rank++;
+                    if (!Settings.chunkLabels || !Settings.chunkBoxes) continue;
                     Vec3 at = new Vec3(x + 8, y + 22, z + 8);
                     int dist = (int)Math.sqrt(Math.pow(x + 8 - player.getX(), 2) + Math.pow(z + 8 - player.getZ(), 2));
                     text(SusChunkModule.title(r.score()) + "  " + dist + "m", at, color, 1.4f);
-                    text(String.format("score %.1f | storage %d | furnaces %d | hoppers %d | beds %d",
-                            r.score(), r.storage(), r.furnaces(), r.hoppers(), r.beds()), at.add(0, -1.6, 0), 0xFFFFFFFF, 0.8f);
+                    text(String.format("score %.1f | ", r.score()) + r.detail(), at.add(0, -1.6, 0), 0xFFFFFFFF, 0.8f);
                 }
             }
             if (Settings.hole) {
@@ -477,36 +580,44 @@ implements ClientModInitializer {
             for (AbstractClientPlayer other : mc.level.players()) {
                 if (other == player) continue;
                 Vec3 p = other.getPosition(pt);
+                int pc = Settings.colorOf("player", accent);
                 if (Settings.esp) {
-                    box(new AABB(p.x - 0.45, p.y - 0.05, p.z - 0.45, p.x + 0.45, p.y + other.getBbHeight() + 0.1, p.z + 0.45), accent);
+                    box(new AABB(p.x - 0.4, p.y - 0.02, p.z - 0.4, p.x + 0.4, p.y + other.getBbHeight() + 0.05, p.z + 0.4),
+                            pc, Settings.fillOf("player", 0), Settings.widthOf("player"));
                     if (Settings.names) {
+                        float sc = Settings.nameScale();
                         int hp = (int)other.getHealth();
                         int hpColor = hp >= 14 ? 0xFF55FF55 : hp >= 7 ? 0xFFFFDD55 : 0xFFFF5555;
-                        Vec3 tag = p.add(0, other.getBbHeight() + 0.7, 0);
-                        text(other.getName().getString(), tag.add(0, 0.35, 0), 0xFFFFFFFF, 1.0f);
-                        text((int)player.distanceTo(other) + "m   " + hp + " hp", tag, hpColor, 0.8f);
+                        Vec3 tag = p.add(0, other.getBbHeight() + 0.35, 0);
+                        text(other.getName().getString(), tag.add(0, 0.5 * sc, 0), 0xFFFFFFFF, sc);
+                        String info = "";
+                        if (Settings.get("nameDist")) info += (int)player.distanceTo(other) + "m";
+                        if (Settings.get("nameHp")) info += (info.isEmpty() ? "" : "  ") + hp + " hp";
+                        if (!info.isEmpty()) text(info, tag, Settings.get("nameHp") ? hpColor : 0xFFFFFFFF, sc * 0.8f);
                     }
                 }
-                if (Settings.tracers) line(start, p.add(0, other.getBbHeight() / 2, 0), accent, lw);
+                if (Settings.tracers) line(start, p.add(0, other.getBbHeight() / 2, 0), pc, tw);
             }
             AABB area = player.getBoundingBox().inflate(48);
             if (Settings.get("mobEsp")) {
                 int n = 0;
+                int mcol = Settings.colorOf("mob", 0xFFFF4D4D);
                 for (Monster m : mc.level.getEntitiesOfClass(Monster.class, area)) {
                     if (n++ >= 20) break;
                     Vec3 p = m.getPosition(pt);
                     double hw = m.getBbWidth() / 2.0;
-                    box(new AABB(p.x - hw, p.y, p.z - hw, p.x + hw, p.y + m.getBbHeight(), p.z + hw), 0xFFFF4D4D);
-                    if (Settings.get("mobTracers")) line(start, p.add(0, m.getBbHeight() / 2, 0), 0xFFFF4D4D, lw * 0.7f);
+                    box(new AABB(p.x - hw, p.y, p.z - hw, p.x + hw, p.y + m.getBbHeight(), p.z + hw), mcol, Settings.fillOf("mob", 1), Settings.widthOf("mob"));
+                    if (Settings.get("mobTracers")) line(start, p.add(0, m.getBbHeight() / 2, 0), mcol, tw * 0.8f);
                 }
             }
             if (Settings.get("itemEsp")) {
                 int n = 0;
+                int icol = Settings.colorOf("item", 0xFF66FFB2);
                 for (ItemEntity ie : mc.level.getEntitiesOfClass(ItemEntity.class, area)) {
                     if (n++ >= 15) break;
                     Vec3 p = ie.getPosition(pt);
-                    box(new AABB(p.x - 0.25, p.y, p.z - 0.25, p.x + 0.25, p.y + 0.5, p.z + 0.25), 0xFF66FFB2);
-                    text(ie.getItem().getHoverName().getString() + " x" + ie.getItem().getCount(), p.add(0, 0.9, 0), 0xFF66FFB2, 0.7f);
+                    box(new AABB(p.x - 0.25, p.y, p.z - 0.25, p.x + 0.25, p.y + 0.5, p.z + 0.25), icol, Settings.fillOf("item", 1), Settings.widthOf("item"));
+                    text(ie.getItem().getHoverName().getString() + " x" + ie.getItem().getCount(), p.add(0, 0.9, 0), icol, 0.7f);
                 }
             }
             if (Settings.waypoints) {
@@ -515,7 +626,7 @@ implements ClientModInitializer {
                     box(new AABB(wp), 0xFF00E5FF);
                     line(c, c.add(0, 40, 0), 0xFF00E5FF, lw * 0.6f);
                     text((int)Math.sqrt(pp.distSqr(wp)) + "m", c.add(0, 1.5, 0), 0xFF00E5FF, 1.0f);
-                    if (Settings.tracers) line(start, c, 0xFF00E5FF, lw * 0.6f);
+                    if (Settings.tracers) line(start, c, 0xFF00E5FF, tw * 0.7f);
                 }
             }
         }
@@ -700,6 +811,7 @@ implements ClientModInitializer {
 
     private static final class Extras {
         static final Map<Long, Geode> GEODES = new ConcurrentHashMap<>();
+        private static final long SESSION_START = System.currentTimeMillis();
         private static KeyMapping zoomKey;
         private static int oldFov = -1;
 
@@ -804,11 +916,12 @@ implements ClientModInitializer {
 
         // turns a world position into a screen position; null when it is behind you
         private static int[] project(Minecraft mc, GuiGraphicsExtractor g, Vec3 point, float pt) {
-            Vec3 look = mc.player.getViewVector(pt);
-            Vec3 rel = point.subtract(mc.player.getEyePosition(pt));
+            Entity cam = mc.getCameraEntity() != null ? mc.getCameraEntity() : mc.player;
+            Vec3 look = cam.getViewVector(pt);
+            Vec3 rel = point.subtract(cam.getEyePosition(pt));
             double depth = rel.dot(look);
             if (depth < 0.2) return null;
-            double yaw = Math.toRadians(mc.player.getViewYRot(pt));
+            double yaw = Math.toRadians(cam.getViewYRot(pt));
             Vec3 right = new Vec3(-Math.cos(yaw), 0, -Math.sin(yaw));
             Vec3 up = right.cross(look);
             int w = mc.getWindow().getGuiScaledWidth(), h = mc.getWindow().getGuiScaledHeight();
@@ -826,7 +939,7 @@ implements ClientModInitializer {
             }
         }
 
-        // screen tracer: a line from the bottom of the screen to the target, a dot, and a label
+        // screen tracer: a line from the crosshair to the target, a dot, and a label
         private static void mark(Minecraft mc, GuiGraphicsExtractor g, Vec3 at, int color, String label, float pt) {
             int[] p = project(mc, g, at, pt);
             if (p == null) return;
@@ -834,7 +947,7 @@ implements ClientModInitializer {
             if (Math.abs(x) > 4000 || Math.abs(y) > 4000) return;
             int c = 0xFF000000 | color & 0xFFFFFF;
             int w = mc.getWindow().getGuiScaledWidth(), h = mc.getWindow().getGuiScaledHeight();
-            line2d(g, w / 2, h, x, y, c);
+            line2d(g, w / 2, h / 2, x, y, c);
             g.fill(x - 3, y - 3, x + 3, y + 3, c);
             if (label != null) {
                 int lw = mc.font.width(label);
@@ -873,6 +986,48 @@ implements ClientModInitializer {
                 Vec3 dm = mc.player.getDeltaMovement();
                 String sp = String.format("%.1f b/s", Math.sqrt(dm.x * dm.x + dm.z * dm.z) * 20.0);
                 g.text(mc.font, sp, 8, sh - 24, 0xFFFFFFFF, true);
+            }
+            if (Freecam.on) {
+                String fc = "FREECAM";
+                g.text(mc.font, fc, (sw - mc.font.width(fc)) / 2, 60, Settings.accent(), true);
+            }
+            if (Settings.get("lightHud")) {
+                BlockPos lp = mc.player.blockPosition();
+                String lt = "Light  block " + mc.level.getBrightness(LightLayer.BLOCK, lp) + "  sky " + mc.level.getBrightness(LightLayer.SKY, lp);
+                g.text(mc.font, lt, (sw - mc.font.width(lt)) / 2, 36, 0xFFFFE066, true);
+            }
+            if (Settings.get("timer")) {
+                long sec = (System.currentTimeMillis() - SESSION_START) / 1000;
+                String tm = String.format("Session %d:%02d:%02d", sec / 3600, sec / 60 % 60, sec % 60);
+                g.text(mc.font, tm, (sw - mc.font.width(tm)) / 2, 48, 0xFFCCCCCC, true);
+            }
+            if (Settings.get("armorHud")) {
+                EquipmentSlot[] slots = {EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET, EquipmentSlot.MAINHAND};
+                int ay = sh / 2 - 45;
+                for (EquipmentSlot sl : slots) {
+                    ItemStack st = mc.player.getItemBySlot(sl);
+                    if (st.isEmpty()) continue;
+                    g.item(st, sw - 24, ay);
+                    if (st.isDamageableItem()) {
+                        String d = String.valueOf(st.getMaxDamage() - st.getDamageValue());
+                        g.text(mc.font, d, sw - 28 - mc.font.width(d), ay + 5, 0xFFFFFFFF, true);
+                    }
+                    ay += 18;
+                }
+            }
+            if (Settings.get("susList") && Settings.susChunk) {
+                int ly = Settings.radar ? 96 : 8;
+                int shown = 0;
+                for (SusChunkModule.Result r : SusChunkModule.top(6)) {
+                    if (r.score() < Settings.sens) continue;
+                    int bx = r.chunkX() * 16 + 8, bz = r.chunkZ() * 16 + 8;
+                    int dist = (int)Math.sqrt(Math.pow(bx - mc.player.getX(), 2) + Math.pow(bz - mc.player.getZ(), 2));
+                    String ln = SusChunkModule.title(r.score()) + "  " + bx + ", " + bz + "  " + dist + "m";
+                    int col = r.score() >= 28.0 ? 0xFFFF5555 : r.score() >= 20.0 ? 0xFFFF9F1C : r.score() >= 12.0 ? 0xFFFFD23F : 0xFF55CCFF;
+                    g.text(mc.font, ln, sw - mc.font.width(ln) - 6, ly, col, true);
+                    ly += 11;
+                    if (++shown >= 5) break;
+                }
             }
             if (Settings.info) {
                 String info = "FPS " + mc.getFps() + "  |  " + mc.player.getDirection().getName()
@@ -922,6 +1077,69 @@ implements ClientModInitializer {
         }
     }
 
+    private static final class Freecam {
+        static final double[] SPEEDS = {0.3, 0.6, 1.0, 2.0};
+        static final String[] NAMES = {"Slow", "Normal", "Fast", "Turbo"};
+        static boolean on = false;
+        private static RemotePlayer cam;
+        private static Vec3 pos = Vec3.ZERO;
+        private static Vec3 saved = Vec3.ZERO;
+        private static ClientLevel level;
+
+        static void init() {
+            ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+                if (mc.player == null || mc.level == null) {
+                    on = false;
+                    cam = null;
+                    return;
+                }
+                boolean want = Settings.get("freecam");
+                if (on && mc.level != level) stop(mc);
+                if (want && !on) start(mc);
+                else if (!want && on) stop(mc);
+                if (on) move(mc);
+            });
+        }
+
+        private static void start(Minecraft mc) {
+            level = mc.level;
+            cam = new RemotePlayer(mc.level, new GameProfile(UUID.randomUUID(), "Freecam"));
+            saved = mc.player.position();
+            pos = saved;
+            cam.setPos(pos.x, pos.y, pos.z);
+            cam.setYRot(mc.player.getYRot());
+            cam.setXRot(mc.player.getXRot());
+            cam.setOldPosAndRot();
+            mc.setCameraEntity(cam);
+            on = true;
+        }
+
+        private static void stop(Minecraft mc) {
+            if (mc.player != null) mc.setCameraEntity(mc.player);
+            cam = null;
+            on = false;
+        }
+
+        private static void move(Minecraft mc) {
+            int idx = Math.floorMod(Settings.cyc("freecamSpeed", 1), SPEEDS.length);
+            Vec3 look = mc.player.getViewVector(1.0f);
+            double yaw = Math.toRadians(mc.player.getYRot());
+            Vec3 right = new Vec3(-Math.cos(yaw), 0, -Math.sin(yaw));
+            double fwd = (mc.options.keyUp.isDown() ? 1 : 0) - (mc.options.keyDown.isDown() ? 1 : 0);
+            double side = (mc.options.keyRight.isDown() ? 1 : 0) - (mc.options.keyLeft.isDown() ? 1 : 0);
+            double vert = (mc.options.keyJump.isDown() ? 1 : 0) - (mc.options.keyShift.isDown() ? 1 : 0);
+            Vec3 dir = look.scale(fwd).add(right.scale(side)).add(0, vert, 0);
+            if (dir.lengthSqr() > 0.0001) pos = pos.add(dir.normalize().scale(SPEEDS[idx]));
+            cam.setOldPosAndRot();
+            cam.setPos(pos.x, pos.y, pos.z);
+            cam.setYRot(mc.player.getYRot());
+            cam.setXRot(mc.player.getXRot());
+            // keep your real body where it was
+            mc.player.setPos(saved.x, saved.y, saved.z);
+            mc.player.setDeltaMovement(Vec3.ZERO);
+        }
+    }
+
     private record Row(String name, String key, Runnable click, List<Row> sub, String desc) {}
 
     private record Hit(int y, int h, int x, int w, Row row) {}
@@ -947,6 +1165,17 @@ implements ClientModInitializer {
             return new Row(name, null, run, List.of(), desc);
         }
 
+        private static final String[] STYLE = {"Outline", "Soft fill", "Filled"};
+        private static final String[] WIDTH = {"Thin", "Normal", "Thick"};
+        private static final String[] NAME_SIZE = {"Tiny", "Small", "Normal", "Large"};
+        private static final String[] COLOR_NAMES = {"Default", "Red", "Orange", "Yellow", "Green", "Cyan", "Blue", "Purple", "Pink", "White", "Brown"};
+
+        // a row that cycles through a list of choices each click
+        private static Row pick(String label, String key, int def, String[] opts, String desc) {
+            return action(label + ": " + opts[Math.floorMod(Settings.cyc(key, def), opts.length)], desc,
+                    () -> Settings.setCyc(key, Math.floorMod(Settings.cyc(key, def) + 1, opts.length)));
+        }
+
         private List<Row> rows() {
             if (tab == 0) return List.of(
                     row("Fullbright", "fullbright", "See clearly everywhere"),
@@ -964,22 +1193,42 @@ implements ClientModInitializer {
                             action("Preset: Storage", "Chests, barrels, spawners...", () -> Picked.addAll("minecraft:chest", "minecraft:trapped_chest", "minecraft:ender_chest",
                                     "minecraft:barrel", "minecraft:shulker_box", "minecraft:hopper", "minecraft:spawner")),
                             action("Clear all picks", "Unpick every block", Picked::clearAll)),
-                    action("ESP strength: " + Settings.POWER[Settings.power], "Line thickness and glow", () -> { Settings.power = (Settings.power + 1) % Settings.POWER.length; Settings.save(); }),
+                    pick("Tracer width", "tracerWidth", 1, WIDTH, "Thickness of every tracer line"),
+                    action("ESP strength: " + Settings.POWER[Settings.power], "Overall line thickness boost", () -> { Settings.power = (Settings.power + 1) % Settings.POWER.length; Settings.save(); }),
                     row("Screen markers", "markers", "Backup lines drawn on your screen"));
             if (tab == 1) return List.of(
-                    row("Player ESP", "esp", "Box and glow on other players",
-                            row("Name tags", "names", "Name, distance and health")),
+                    row("Player ESP", "esp", "Box around other players",
+                            pick("Style", "playerStyle", 0, STYLE, "Outline keeps skins visible"),
+                            pick("Line width", "playerWidth", 1, WIDTH, "Thickness of the box outline"),
+                            pick("Color", "playerColor", 0, COLOR_NAMES, "Default uses your theme"),
+                            row("Glow outline", "glow", "Vanilla glow around players"),
+                            row("Name tags", "names", "Floating text above players"),
+                            pick("Name size", "nameSize", 1, NAME_SIZE, "How big the tag text is"),
+                            row("Show distance", "nameDist", "Distance in the tag"),
+                            row("Show health", "nameHp", "Health in the tag")),
                     row("Player Tracers", "tracers", "Lines to other players"),
                     row("Mob ESP", "mobEsp", "Boxes on hostile mobs",
+                            pick("Style", "mobStyle", 1, STYLE, "Outline, soft or filled"),
+                            pick("Line width", "mobWidth", 1, WIDTH, "Thickness of the box outline"),
+                            pick("Color", "mobColor", 0, COLOR_NAMES, "Default is red"),
                             row("Mob tracers", "mobTracers", "Lines to hostile mobs")),
-                    row("Item ESP", "itemEsp", "Boxes on dropped items"),
+                    row("Item ESP", "itemEsp", "Boxes on dropped items",
+                            pick("Style", "itemStyle", 1, STYLE, "Outline, soft or filled"),
+                            pick("Line width", "itemWidth", 1, WIDTH, "Thickness of the box outline"),
+                            pick("Color", "itemColor", 0, COLOR_NAMES, "Default is mint green")),
                     row("Player Alert", "alert", "Warns when someone is near"));
             if (tab == 2) return List.of(
                     row("Sus Chunk", "susChunk", "Finds chunks that look like bases",
                             row("Chunk boxes", "chunkBoxes", "Outline the top 3 chunks"),
-                            row("Chunk titles", "chunkLabels", "Rating and block counts"),
+                            row("Chunk titles", "chunkLabels", "Rating and what was found"),
+                            row("Chunk tracer", "chunkTracer", "Line to the best chunk"),
                             row("Chunk beam", "chunkBeam", "Tall beam through the chunk"),
-                            action("Min score: " + Settings.sens, "Lower shows more chunks", () -> { Settings.sens = Settings.sens == 2 ? 3 : Settings.sens == 3 ? 6 : Settings.sens == 6 ? 12 : Settings.sens == 12 ? 20 : 2; Settings.save(); })),
+                            row("Sus list", "susList", "Top 5 chunks with coords on screen"),
+                            action("Min score: " + Settings.sens, "Lower shows more chunks", () -> { Settings.sens = Settings.sens == 2 ? 3 : Settings.sens == 3 ? 6 : Settings.sens == 6 ? 12 : Settings.sens == 12 ? 20 : 2; Settings.save(); }),
+                            action("Scan range: " + Settings.susRange + " chunks", "Limited by your render distance", () -> {
+                                Settings.susRange = Settings.susRange == 8 ? 12 : Settings.susRange == 12 ? 16 : Settings.susRange == 16 ? 24 : 8;
+                                Settings.save();
+                            })),
                     row("Geode Finder", "geode", "Marks big amethyst geodes"),
                     row("Light Finder", "lights", "Torches, lanterns, lamps"),
                     row("Hole ESP", "hole", "Safe 1x1 holes on the floor",
@@ -991,12 +1240,21 @@ implements ClientModInitializer {
                     row("Info bar", "info", "FPS, direction, Nether coords"),
                     row("Keystrokes", "keys", "WASD and jump display"),
                     row("Speedometer", "speed", "Your speed in blocks per second"),
+                    row("Armor HUD", "armorHud", "Armor and held item with durability"),
+                    row("Light level", "lightHud", "Block and sky light where you stand"),
+                    row("Session timer", "timer", "How long you have been playing"),
                     row("Crosshair", "crosshair", "Themed crosshair on screen"));
             if (tab == 4) return List.of(
+                    row("Freecam", "freecam", "Fly the camera, body stays put",
+                            pick("Speed", "freecamSpeed", 1, Freecam.NAMES, "How fast the camera flies")),
                     row("Auto Sprint", "sprint", "Always sprint while walking"),
                     row("Zoom", "zoom", "Hold C to zoom in"),
                     row("FPS Booster", "fps", "Lower render distance, no shadows"),
-                    row("Chunk Borders", "chunkBorders", "Outline the chunk you are in"));
+                    row("Chunk Borders", "chunkBorders", "Outline the chunk you are in"),
+                    action("FOV: " + this.minecraft.options.fov().get(), "Click to cycle 70 / 90 / 100 / 110", () -> {
+                        int cur = this.minecraft.options.fov().get();
+                        this.minecraft.options.fov().set(cur < 90 ? 90 : cur < 100 ? 100 : cur < 110 ? 110 : 70);
+                    }));
             if (tab == 5) return List.of(
                     row("Show waypoints", "waypoints", "Boxes and beams at saved spots"),
                     action("Add waypoint here", "Saves your current position", () -> Waypoints.add(this.minecraft.player.blockPosition())),
@@ -1224,14 +1482,42 @@ implements ClientModInitializer {
         public int furnaces;
         public int hoppers;
         public int beds;
+        public int craft;
+        public int redstone;
+        public int built;
+        public int lights;
+        public int village;
 
         public double score() {
-            double s = 3.0 * Math.sqrt(this.storage) + 2.0 * Math.sqrt(this.furnaces) + 2.0 * Math.sqrt(this.beds) + 1.0 * Math.sqrt(this.hoppers);
-            int kinds = (this.storage > 0 ? 1 : 0) + (this.furnaces > 0 ? 1 : 0) + (this.beds > 0 ? 1 : 0) + (this.hoppers > 0 ? 1 : 0);
-            if (kinds >= 3) {
-                s += 4.0;
-            }
+            double s = 3.0 * Math.sqrt(storage) + 2.0 * Math.sqrt(furnaces) + 2.0 * Math.sqrt(beds) + 1.2 * Math.sqrt(hoppers)
+                    + 2.5 * Math.sqrt(craft) + 1.5 * Math.sqrt(redstone)
+                    + Math.min(8.0, 0.4 * Math.sqrt(built)) + Math.min(3.0, 0.3 * Math.sqrt(lights));
+            int kinds = (storage > 0 ? 1 : 0) + (furnaces > 0 ? 1 : 0) + (beds > 0 ? 1 : 0) + (hoppers > 0 ? 1 : 0) + (craft > 0 ? 1 : 0) + (redstone > 0 ? 1 : 0);
+            if (kinds >= 3) s += 4.0;
+            if (kinds >= 5) s += 4.0;
+            // villages have beds, workstations and bells too, so they count for less
+            if (village > 0) s *= 0.5;
             return s;
+        }
+
+        private static void part(StringBuilder sb, String name, int v) {
+            if (v <= 0) return;
+            if (sb.length() > 0) sb.append(", ");
+            sb.append(name).append(' ').append(v);
+        }
+
+        public String detail() {
+            StringBuilder sb = new StringBuilder();
+            part(sb, "storage", storage);
+            part(sb, "furnaces", furnaces);
+            part(sb, "hoppers", hoppers);
+            part(sb, "beds", beds);
+            part(sb, "workstations", craft);
+            part(sb, "redstone", redstone);
+            part(sb, "built", built);
+            part(sb, "lights", lights);
+            if (village > 0) sb.append(" (village?)");
+            return sb.length() == 0 ? "nothing" : sb.toString();
         }
 
         public String level() {
@@ -1255,7 +1541,43 @@ implements ClientModInitializer {
         private static final int[] COLORS = {0xFF8B5CF6, 0xFF2F8CFF, 0xFFE5484D, 0xFF2FBF8F};
         static final Properties P = new Properties();
         public static boolean susChunk, fullbright, esp, storageEsp, tracers, chunkBoxes, waypoints, radar, lights, names, chunkLabels, hud, geode, sprint, zoom, fps, alert, info, overlay, blockTracers, blockBoxes, hole, holeAll;
-        public static int theme = 0, range = 8, sens = 3, power = 2, holeRange = 8, tracerCount = 8;
+        public static int theme = 0, range = 8, sens = 3, power = 2, holeRange = 8, tracerCount = 8, susRange = 12;
+
+        static int cyc(String key, int def) {
+            try {
+                return Integer.parseInt(P.getProperty(key, String.valueOf(def)));
+            } catch (NumberFormatException e) {
+                return def;
+            }
+        }
+
+        static void setCyc(String key, int v) {
+            P.setProperty(key, String.valueOf(v));
+            save();
+        }
+
+        // line thickness for one module (prefix like "player"), scaled by the ESP strength setting
+        static float widthOf(String prefix) {
+            int w = Math.floorMod(cyc(prefix + "Width", 1), 3);
+            float base = w == 0 ? 1.5f : w == 1 ? 3f : 5f;
+            return base * (power == 0 ? 0.8f : power == 1 ? 1.0f : 1.3f);
+        }
+
+        // 0 = outline only, so skins and blocks stay visible
+        static int fillOf(String prefix, int def) {
+            int st = Math.floorMod(cyc(prefix + "Style", def), 3);
+            return st == 0 ? 0 : st == 1 ? 0x38 : 0x78;
+        }
+
+        static int colorOf(String prefix, int def) {
+            int i = Math.floorMod(cyc(prefix + "Color", 0), Picked.PALETTE.length + 1);
+            return i == 0 ? def : Picked.PALETTE[i - 1];
+        }
+
+        static float nameScale() {
+            float[] sizes = {0.4f, 0.55f, 0.8f, 1.1f};
+            return sizes[Math.floorMod(cyc("nameSize", 1), sizes.length)];
+        }
 
         // outline thickness and fill opacity for every ESP box
         static float lineW() {
@@ -1297,7 +1619,7 @@ implements ClientModInitializer {
         }
 
         static void load() {
-            for (String k : new String[]{"susChunk", "chunkBoxes", "chunkLabels", "waypoints", "radar", "names", "hud", "blockTracers"}) {
+            for (String k : new String[]{"susChunk", "chunkBoxes", "chunkLabels", "waypoints", "radar", "names", "hud", "blockTracers", "glow", "nameDist", "nameHp"}) {
                 P.setProperty(k, "true");
             }
             try {
@@ -1309,6 +1631,7 @@ implements ClientModInitializer {
                 sens = Integer.parseInt(P.getProperty("sens2", "3"));
                 holeRange = Integer.parseInt(P.getProperty("holeRange", "8"));
                 tracerCount = Integer.parseInt(P.getProperty("tracerCount", "8"));
+                susRange = Integer.parseInt(P.getProperty("susRange", "12"));
                 power = Math.floorMod(Integer.parseInt(P.getProperty("power", "2")), POWER.length);
             } catch (IOException | NumberFormatException e) {
                 LOG.warn("[Nova] could not load settings", e);
@@ -1322,6 +1645,7 @@ implements ClientModInitializer {
             P.setProperty("sens2", String.valueOf(sens));
             P.setProperty("holeRange", String.valueOf(holeRange));
             P.setProperty("tracerCount", String.valueOf(tracerCount));
+            P.setProperty("susRange", String.valueOf(susRange));
             P.setProperty("power", String.valueOf(power));
             try (var out = Files.newOutputStream(file())) {
                 P.store(out, "Nova");
