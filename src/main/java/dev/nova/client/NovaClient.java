@@ -1223,6 +1223,8 @@ implements ClientModInitializer {
             vel = Vec3.ZERO;
             lastNs = System.nanoTime();
             cam = new Marker(mc.player.getType(), mc.level);
+            // other mods (Essential cosmetics) ask the camera entity for its id, and an entity that was never added to the world has none
+            cam.setId(Integer.MAX_VALUE - 16);
             cam.setPos(pos.x, pos.y, pos.z);
             cam.setYRot(mc.player.getYRot());
             cam.setXRot(mc.player.getXRot());
