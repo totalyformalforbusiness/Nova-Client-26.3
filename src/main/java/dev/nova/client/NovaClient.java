@@ -7,7 +7,6 @@ import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.Marker;
 import net.minecraft.world.level.LightLayer;
@@ -1219,10 +1218,11 @@ implements ClientModInitializer {
         private static void start(Minecraft mc) {
             level = mc.level;
             saved = mc.player.position();
-            pos = mc.player.getEyePosition();
+            // the camera starts at your feet; the marker borrows the player's entity type, so its eye height matches yours
+            pos = mc.player.position();
             vel = Vec3.ZERO;
             lastNs = System.nanoTime();
-            cam = new Marker(EntityType.MARKER, mc.level);
+            cam = new Marker(mc.player.getType(), mc.level);
             cam.setPos(pos.x, pos.y, pos.z);
             cam.setYRot(mc.player.getYRot());
             cam.setXRot(mc.player.getXRot());
