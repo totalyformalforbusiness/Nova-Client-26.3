@@ -6,11 +6,10 @@ import java.util.Set;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.core.registries.BuiltInRegistries;
-import com.mojang.authlib.GameProfile;
-import java.util.UUID;
-import net.minecraft.client.player.RemotePlayer;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.Marker;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.Monster;
@@ -25,16 +24,14 @@ import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Properties;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.function.BooleanSupplier;
 import net.fabricmc.api.ClientModInitializer;
-import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientChunkEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
@@ -45,13 +42,11 @@ import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
-import net.minecraft.client.gui.components.events.GuiEventListener;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.Vec3i;
 import net.minecraft.gizmos.GizmoStyle;
 import net.minecraft.gizmos.Gizmos;
 import net.minecraft.gizmos.TextGizmo;
@@ -68,7 +63,6 @@ import net.minecraft.world.level.block.entity.DispenserBlockEntity;
 import net.minecraft.world.level.block.entity.EnderChestBlockEntity;
 import net.minecraft.world.level.block.entity.HopperBlockEntity;
 import net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity;
-import net.minecraft.world.level.block.entity.SpawnerBlockEntity;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.phys.AABB;
@@ -148,6 +142,15 @@ implements ClientModInitializer {
 
     private static final class Menu {
         private static KeyMapping openKey;
+        // every toggle that gets its own key: {setting key, label}
+        private static final String[][] BINDS = {
+                {"esp", "Player ESP"}, {"tracers", "Tracers"}, {"storageEsp", "Block ESP"}, {"mobEsp", "Mob ESP"},
+                {"itemEsp", "Item ESP"}, {"hole", "Hole ESP"}, {"susChunk", "Sus Chunk"}, {"lights", "Light Finder"},
+                {"geode", "Geode Finder"}, {"freecam", "Freecam"}, {"fullbright", "Fullbright"}, {"all", "All ESP"}};
+        // default keys: numpad 1-9 and 0. -1 means unbound. Change them in Options > Controls > Key Binds
+        private static final int[] DEFAULTS = {321, 322, 323, 324, 325, 326, 327, 328, -1, 329, -1, 320};
+        private static final KeyMapping[] KEYS = new KeyMapping[BINDS.length];
+        static final String[] ALL = {"esp", "tracers", "storageEsp", "mobEsp", "itemEsp", "hole", "lights", "geode", "susChunk"};
 
         private Menu() {
         }
@@ -155,12 +158,33 @@ implements ClientModInitializer {
         static void init() {
             KeyMapping.Category category = KeyMapping.Category.register((Identifier)Identifier.fromNamespaceAndPath((String)"nova", (String)"nova_client"));
             openKey = KeyMappingHelper.registerKeyMapping((KeyMapping)new KeyMapping("key.nova.open_menu", InputConstants.Type.KEYBOARD, 229, category));
+            for (int i = 0; i < BINDS.length; i++) {
+                KEYS[i] = KeyMappingHelper.registerKeyMapping(new KeyMapping("Nova - " + BINDS[i][1], InputConstants.Type.KEYBOARD, DEFAULTS[i], category));
+            }
             ClientTickEvents.END_CLIENT_TICK.register(client -> {
                 while (openKey.consumeClick()) {
                     if (client.player == null) continue;
                     client.gui.setScreen((Screen)new MenuScreen());
                 }
+                for (int i = 0; i < KEYS.length; i++) {
+                    while (KEYS[i].consumeClick()) {
+                        if (client.player == null) continue;
+                        toggle(BINDS[i][0], BINDS[i][1]);
+                    }
+                }
             });
+        }
+
+        static void toggle(String key, String label) {
+            if (key.equals("all")) {
+                boolean any = false;
+                for (String k : ALL) any |= Settings.get(k);
+                Settings.setMany(ALL, !any);
+                Extras.toast("All ESP " + (!any ? "ON" : "OFF"));
+            } else {
+                Settings.flip(key);
+                Extras.toast(label + (Settings.get(key) ? " ON" : " OFF"));
+            }
         }
     }
 
@@ -410,6 +434,10 @@ implements ClientModInitializer {
         private static int RADIUS = 8;
         private static int cursor = 0;
         private static ClientLevel lastLevel;
+        // camera eye and look direction for the frame being drawn, used by the shared tracer origin
+        private static Vec3 eye = Vec3.ZERO;
+        private static Vec3 look = new Vec3(0, 0, 1);
+        private static boolean warned = false;
 
         static void reset() {
             FOUND.clear();
@@ -499,8 +527,8 @@ implements ClientModInitializer {
                 Gizmos.cuboid(box, GizmoStyle.stroke(0xFF000000 | rgb, width)).setAlwaysOnTop();
                 return;
             }
-            double pulse = 0.8 + 0.2 * Math.sin(System.currentTimeMillis() / 180.0);
-            int alpha = (int)(fill * pulse);
+            double pulse = 0.85 + 0.15 * Math.sin(System.currentTimeMillis() / 180.0);
+            int alpha = Math.min(255, (int)(fill * pulse));
             Gizmos.cuboid(box, GizmoStyle.strokeAndFill(0xFF000000 | rgb, width, alpha << 24 | rgb)).setAlwaysOnTop();
         }
 
@@ -508,18 +536,42 @@ implements ClientModInitializer {
             Gizmos.line(a, b, 0xFF000000 | color & 0xFFFFFF, width).setAlwaysOnTop();
         }
 
+        // the one shared tracer start point: a few blocks in front of the camera, dead center on the crosshair.
+        // It sits ahead of the eye so view bobbing barely moves it, and never closer than the target.
+        private static Vec3 origin(Vec3 to) {
+            double along = to.subtract(eye).dot(look);
+            double dist = Math.max(0.6, Math.min(3.0, along * 0.5));
+            return eye.add(look.scale(dist));
+        }
+
+        private static void tracer(Vec3 to, int color, float width) {
+            line(origin(to), to, color, width);
+        }
+
         private static void render() {
+            try {
+                renderInner();
+            } catch (Throwable t) {
+                if (!warned) {
+                    warned = true;
+                    LOG.error("[Nova] ESP render failed", t);
+                }
+            }
+        }
+
+        private static void renderInner() {
             Minecraft mc = Minecraft.getInstance();
             LocalPlayer player = mc.player;
             if (player == null || mc.level == null) return;
+            // freecam moves the camera every frame, so it is updated here, before anything is drawn
+            Freecam.frame(mc);
             // interpolate between ticks so nothing stutters when you jump or move
             float pt = mc.getDeltaTracker().getGameTimeDeltaPartialTick(true);
             int accent = Settings.accent();
-            BlockPos pp = player.blockPosition();
-            // every tracer starts at the crosshair (of the camera, so free cam works too)
             Entity cam = mc.getCameraEntity() != null ? mc.getCameraEntity() : player;
-            Vec3 look = cam.getViewVector(pt);
-            Vec3 start = cam.getEyePosition(pt).add(look.scale(1.0));
+            eye = cam.getEyePosition(pt);
+            look = cam.getViewVector(pt);
+            BlockPos pp = BlockPos.containing(eye.x, eye.y, eye.z);
             float lw = Settings.lineW();
             float tw = Settings.widthOf("tracer");
 
@@ -537,7 +589,7 @@ implements ClientModInitializer {
                         if (picks >= 300) continue;
                         Vec3 c = Vec3.atCenterOf(e.pos());
                         if (Settings.blockBoxes) box(new AABB(e.pos()).inflate(0.03), e.stroke());
-                        if (Settings.blockTracers && picks < Settings.tracerCount) line(start, c, e.stroke(), tw);
+                        if (Settings.blockTracers && picks < Settings.tracerCount) tracer(c, e.stroke(), tw);
                         if (picks < 3) {
                             text(e.name() + " " + (int)Math.sqrt(e.pos().distSqr(pp)) + "m", c.add(0, 1.1, 0), 0xFFFFFFFF, 0.8f);
                         }
@@ -552,16 +604,16 @@ implements ClientModInitializer {
                     int color = r.score() >= 28.0 ? 0xFFFF2D2D : r.score() >= 20.0 ? 0xFFFF7A18 : r.score() >= 12.0 ? 0xFFFFD23F : 0xFF55CCFF;
                     double x = r.chunkX() * 16, z = r.chunkZ() * 16;
                     // fixed height band, so jumping does not move the box
-                    double y = Math.floor(player.getY() / 32.0) * 32.0;
+                    double y = Math.floor(eye.y / 32.0) * 32.0;
                     if (Settings.chunkBoxes) {
-                        Gizmos.cuboid(new AABB(x, y, z, x + 16, y + 32, z + 16), GizmoStyle.stroke(0xFF000000 | color & 0xFFFFFF, lw * 0.6f)).setAlwaysOnTop();
-                        if (Settings.get("chunkBeam")) line(new Vec3(x + 8, y - 32, z + 8), new Vec3(x + 8, y + 96, z + 8), color, lw * 0.5f);
+                        Gizmos.cuboid(new AABB(x, y, z, x + 16, y + 32, z + 16), GizmoStyle.stroke(0xFF000000 | color & 0xFFFFFF, lw * 0.9f)).setAlwaysOnTop();
+                        if (Settings.get("chunkBeam")) line(new Vec3(x + 8, y - 32, z + 8), new Vec3(x + 8, y + 96, z + 8), color, lw * 0.6f);
                     }
-                    if (Settings.get("chunkTracer") && rank == 0) line(start, new Vec3(x + 8, y + 16, z + 8), color, tw);
+                    if (Settings.get("chunkTracer") && rank == 0) tracer(new Vec3(x + 8, y + 16, z + 8), color, tw);
                     rank++;
                     if (!Settings.chunkLabels || !Settings.chunkBoxes) continue;
                     Vec3 at = new Vec3(x + 8, y + 22, z + 8);
-                    int dist = (int)Math.sqrt(Math.pow(x + 8 - player.getX(), 2) + Math.pow(z + 8 - player.getZ(), 2));
+                    int dist = (int)Math.sqrt(Math.pow(x + 8 - eye.x, 2) + Math.pow(z + 8 - eye.z, 2));
                     text(SusChunkModule.title(r.score()) + "  " + dist + "m", at, color, 1.4f);
                     text(String.format("score %.1f | ", r.score()) + r.detail(), at.add(0, -1.6, 0), 0xFFFFFFFF, 0.8f);
                 }
@@ -574,12 +626,16 @@ implements ClientModInitializer {
             }
             if (Settings.get("chunkBorders")) {
                 double bx = (pp.getX() >> 4) * 16, bz = (pp.getZ() >> 4) * 16;
-                double by = Math.floor(player.getY() / 16.0) * 16.0;
-                Gizmos.cuboid(new AABB(bx, by - 16, bz, bx + 16, by + 32, bz + 16), GizmoStyle.stroke(0xFF000000 | accent & 0xFFFFFF, lw * 0.4f)).setAlwaysOnTop();
+                double by = Math.floor(eye.y / 16.0) * 16.0;
+                Gizmos.cuboid(new AABB(bx, by - 16, bz, bx + 16, by + 32, bz + 16), GizmoStyle.stroke(0xFF000000 | accent & 0xFFFFFF, lw * 0.5f)).setAlwaysOnTop();
             }
+            double playerRange = Settings.rangeOf("player", 128);
             for (AbstractClientPlayer other : mc.level.players()) {
-                if (other == player) continue;
+                boolean self = other == player;
+                // in freecam your own body gets a box too, so you can see where you left it
+                if (self && !Freecam.on) continue;
                 Vec3 p = other.getPosition(pt);
+                if (p.distanceTo(eye) > playerRange) continue;
                 int pc = Settings.colorOf("player", accent);
                 if (Settings.esp) {
                     box(new AABB(p.x - 0.4, p.y - 0.02, p.z - 0.4, p.x + 0.4, p.y + other.getBbHeight() + 0.05, p.z + 0.4),
@@ -589,35 +645,46 @@ implements ClientModInitializer {
                         int hp = (int)other.getHealth();
                         int hpColor = hp >= 14 ? 0xFF55FF55 : hp >= 7 ? 0xFFFFDD55 : 0xFFFF5555;
                         Vec3 tag = p.add(0, other.getBbHeight() + 0.35, 0);
-                        text(other.getName().getString(), tag.add(0, 0.5 * sc, 0), 0xFFFFFFFF, sc);
+                        text(self ? "You" : other.getName().getString(), tag.add(0, 0.5 * sc, 0), 0xFFFFFFFF, sc);
                         String info = "";
-                        if (Settings.get("nameDist")) info += (int)player.distanceTo(other) + "m";
+                        if (Settings.get("nameDist")) info += (int)p.distanceTo(eye) + "m";
                         if (Settings.get("nameHp")) info += (info.isEmpty() ? "" : "  ") + hp + " hp";
                         if (!info.isEmpty()) text(info, tag, Settings.get("nameHp") ? hpColor : 0xFFFFFFFF, sc * 0.8f);
                     }
                 }
-                if (Settings.tracers) line(start, p.add(0, other.getBbHeight() / 2, 0), pc, tw);
+                if (Settings.tracers && !self) tracer(p.add(0, other.getBbHeight() / 2, 0), pc, tw);
             }
-            AABB area = player.getBoundingBox().inflate(48);
             if (Settings.get("mobEsp")) {
-                int n = 0;
+                double mr = Settings.rangeOf("mob", 64);
                 int mcol = Settings.colorOf("mob", 0xFFFF4D4D);
-                for (Monster m : mc.level.getEntitiesOfClass(Monster.class, area)) {
-                    if (n++ >= 20) break;
+                int mfill = Settings.fillOf("mob", 20);
+                float mlw = Settings.widthOf("mob");
+                List<Monster> mobs = new ArrayList<>(mc.level.getEntitiesOfClass(Monster.class,
+                        new AABB(eye.x - mr, eye.y - mr, eye.z - mr, eye.x + mr, eye.y + mr, eye.z + mr)));
+                mobs.sort(Comparator.comparingDouble((Monster m) -> m.position().distanceToSqr(eye)));
+                int n = 0;
+                for (Monster m : mobs) {
+                    if (n++ >= 40) break;
                     Vec3 p = m.getPosition(pt);
                     double hw = m.getBbWidth() / 2.0;
-                    box(new AABB(p.x - hw, p.y, p.z - hw, p.x + hw, p.y + m.getBbHeight(), p.z + hw), mcol, Settings.fillOf("mob", 1), Settings.widthOf("mob"));
-                    if (Settings.get("mobTracers")) line(start, p.add(0, m.getBbHeight() / 2, 0), mcol, tw * 0.8f);
+                    box(new AABB(p.x - hw, p.y, p.z - hw, p.x + hw, p.y + m.getBbHeight(), p.z + hw), mcol, mfill, mlw);
+                    if (Settings.get("mobTracers")) tracer(p.add(0, m.getBbHeight() / 2, 0), mcol, tw * 0.8f);
                 }
             }
             if (Settings.get("itemEsp")) {
-                int n = 0;
+                double ir = Settings.rangeOf("item", 48);
                 int icol = Settings.colorOf("item", 0xFF66FFB2);
-                for (ItemEntity ie : mc.level.getEntitiesOfClass(ItemEntity.class, area)) {
-                    if (n++ >= 15) break;
+                int ifill = Settings.fillOf("item", 25);
+                float ilw = Settings.widthOf("item");
+                List<ItemEntity> items = new ArrayList<>(mc.level.getEntitiesOfClass(ItemEntity.class,
+                        new AABB(eye.x - ir, eye.y - ir, eye.z - ir, eye.x + ir, eye.y + ir, eye.z + ir)));
+                items.sort(Comparator.comparingDouble((ItemEntity ie) -> ie.position().distanceToSqr(eye)));
+                int n = 0;
+                for (ItemEntity ie : items) {
+                    if (n++ >= 30) break;
                     Vec3 p = ie.getPosition(pt);
-                    box(new AABB(p.x - 0.25, p.y, p.z - 0.25, p.x + 0.25, p.y + 0.5, p.z + 0.25), icol, Settings.fillOf("item", 1), Settings.widthOf("item"));
-                    text(ie.getItem().getHoverName().getString() + " x" + ie.getItem().getCount(), p.add(0, 0.9, 0), icol, 0.7f);
+                    box(new AABB(p.x - 0.25, p.y, p.z - 0.25, p.x + 0.25, p.y + 0.5, p.z + 0.25), icol, ifill, ilw);
+                    if (n <= 8) text(ie.getItem().getHoverName().getString() + " x" + ie.getItem().getCount(), p.add(0, 0.9, 0), icol, 0.7f);
                 }
             }
             if (Settings.waypoints) {
@@ -626,7 +693,7 @@ implements ClientModInitializer {
                     box(new AABB(wp), 0xFF00E5FF);
                     line(c, c.add(0, 40, 0), 0xFF00E5FF, lw * 0.6f);
                     text((int)Math.sqrt(pp.distSqr(wp)) + "m", c.add(0, 1.5, 0), 0xFF00E5FF, 1.0f);
-                    if (Settings.tracers) line(start, c, 0xFF00E5FF, tw * 0.7f);
+                    if (Settings.tracers) tracer(c, 0xFF00E5FF, tw * 0.7f);
                 }
             }
         }
@@ -636,6 +703,8 @@ implements ClientModInitializer {
     }
 
     private static final class Radar {
+        private static boolean warned = false;
+
         private Radar() {
         }
 
@@ -668,7 +737,8 @@ implements ClientModInitializer {
                 round(g, 4, y - 2, f.width("NOVA CLIENT") + 8, 13, 0xC0101016);
                 g.text(f, "NOVA CLIENT", 8, y + 1, Settings.accent(), true);
                 for (String[] mod : new String[][]{{"Fullbright", "fullbright"}, {"Player ESP", "esp"}, {"Tracers", "tracers"},
-                        {"Block ESP", "storageEsp"}, {"Light Finder", "lights"}, {"Sus Chunk", "susChunk"}}) {
+                        {"Block ESP", "storageEsp"}, {"Mob ESP", "mobEsp"}, {"Item ESP", "itemEsp"}, {"Hole ESP", "hole"},
+                        {"Light Finder", "lights"}, {"Sus Chunk", "susChunk"}, {"Geode Finder", "geode"}, {"Freecam", "freecam"}}) {
                     if (!Settings.get(mod[1])) continue;
                     y += 11;
                     g.fill(4, y + 3, 6, y + 12, Settings.accent());
@@ -677,7 +747,14 @@ implements ClientModInitializer {
                 BlockPos b = m.player.blockPosition();
                 g.text(f, "XYZ " + b.getX() + " " + b.getY() + " " + b.getZ(), 6, y + 18, 0xFFCCCCCC, true);
             }
-            Extras.overlay(g);
+            try {
+                Extras.overlay(g);
+            } catch (Throwable t) {
+                if (!warned) {
+                    warned = true;
+                    LOG.error("[Nova] HUD overlay failed", t);
+                }
+            }
             if (!Settings.radar) {
                 return;
             }
@@ -814,12 +891,20 @@ implements ClientModInitializer {
         private static final long SESSION_START = System.currentTimeMillis();
         private static KeyMapping zoomKey;
         private static int oldFov = -1;
+        // small message that fades out near the bottom of the screen (shown when a keybind flips a module)
+        private static String toastText = "";
+        private static long toastAt = 0L;
 
         record Geode(BlockPos pos, int clusters, int budding) {}
 
         record Hole(BlockPos pos, int color) {}
 
         static volatile List<Hole> HOLES = new ArrayList<>();
+
+        static void toast(String s) {
+            toastText = s;
+            toastAt = System.currentTimeMillis();
+        }
 
         private static boolean solid(ClientLevel lv, BlockPos q) {
             return !lv.getBlockState(q).getCollisionShape(lv, q).isEmpty();
@@ -988,7 +1073,8 @@ implements ClientModInitializer {
                 g.text(mc.font, sp, 8, sh - 24, 0xFFFFFFFF, true);
             }
             if (Freecam.on) {
-                String fc = "FREECAM";
+                int idx = Math.floorMod(Settings.cyc("freecamSpeed", 1), Freecam.NAMES.length);
+                String fc = "FREECAM  " + Freecam.NAMES[idx] + "  (Sprint = boost)";
                 g.text(mc.font, fc, (sw - mc.font.width(fc)) / 2, 60, Settings.accent(), true);
             }
             if (Settings.get("lightHud")) {
@@ -1035,6 +1121,16 @@ implements ClientModInitializer {
                         + "  |  /8 " + mc.player.blockPosition().getX() / 8 + " " + mc.player.blockPosition().getZ() / 8;
                 g.text(mc.font, info, 6, mc.getWindow().getGuiScaledHeight() - 12, Settings.accent(), true);
             }
+            long toastAge = System.currentTimeMillis() - toastAt;
+            if (!toastText.isEmpty() && toastAge < 1800) {
+                int a = toastAge > 1300 ? (int)(255 * (1800 - toastAge) / 500f) : 255;
+                if (a > 16) {
+                    int tw = mc.font.width(toastText);
+                    int tx = (sw - tw) / 2, ty = sh / 2 + 36;
+                    Radar.round(g, tx - 6, ty - 4, tw + 12, 15, (a * 190 / 255) << 24 | 0x101016);
+                    g.text(mc.font, toastText, tx, ty, a << 24 | (Settings.accent() & 0xFFFFFF), true);
+                }
+            }
             int near = 0;
             for (AbstractClientPlayer o : mc.level.players()) {
                 if (o == mc.player) continue;
@@ -1077,35 +1173,56 @@ implements ClientModInitializer {
         }
     }
 
+    // Freecam: the camera is moved to an invisible Marker entity, so no fake player is ever created.
+    // The marker's position is updated every frame (not every tick), which is what makes it smooth.
+    // Any error while running turns Freecam off instead of crashing the game.
     private static final class Freecam {
-        static final double[] SPEEDS = {0.3, 0.6, 1.0, 2.0};
+        static final double[] SPEEDS = {6.0, 14.0, 30.0, 70.0};
         static final String[] NAMES = {"Slow", "Normal", "Fast", "Turbo"};
         static boolean on = false;
-        private static RemotePlayer cam;
+        private static Marker cam;
         private static Vec3 pos = Vec3.ZERO;
+        private static Vec3 vel = Vec3.ZERO;
         private static Vec3 saved = Vec3.ZERO;
         private static ClientLevel level;
+        private static long lastNs = 0L;
 
         static void init() {
             ClientTickEvents.END_CLIENT_TICK.register(mc -> {
                 if (mc.player == null || mc.level == null) {
+                    if (on) Settings.P.setProperty("freecam", "false");
                     on = false;
                     cam = null;
                     return;
                 }
-                boolean want = Settings.get("freecam");
-                if (on && mc.level != level) stop(mc);
-                if (want && !on) start(mc);
-                else if (!want && on) stop(mc);
-                if (on) move(mc);
+                try {
+                    boolean want = Settings.get("freecam");
+                    if (on && mc.level != level) {
+                        stop(mc);
+                        Settings.P.setProperty("freecam", "false");
+                        Settings.save();
+                        want = false;
+                    }
+                    if (want && !on) start(mc);
+                    else if (!want && on) stop(mc);
+                    if (on) {
+                        // keep your real body where it was
+                        mc.player.setPos(saved.x, saved.y, saved.z);
+                        mc.player.setDeltaMovement(Vec3.ZERO);
+                    }
+                } catch (Throwable t) {
+                    fail(mc, t);
+                }
             });
         }
 
         private static void start(Minecraft mc) {
             level = mc.level;
-            cam = new RemotePlayer(mc.level, new GameProfile(UUID.randomUUID(), "Freecam"));
             saved = mc.player.position();
-            pos = saved;
+            pos = mc.player.getEyePosition();
+            vel = Vec3.ZERO;
+            lastNs = System.nanoTime();
+            cam = new Marker(EntityType.MARKER, mc.level);
             cam.setPos(pos.x, pos.y, pos.z);
             cam.setYRot(mc.player.getYRot());
             cam.setXRot(mc.player.getXRot());
@@ -1120,27 +1237,51 @@ implements ClientModInitializer {
             on = false;
         }
 
-        private static void move(Minecraft mc) {
-            int idx = Math.floorMod(Settings.cyc("freecamSpeed", 1), SPEEDS.length);
-            Vec3 look = mc.player.getViewVector(1.0f);
-            double yaw = Math.toRadians(mc.player.getYRot());
-            Vec3 right = new Vec3(-Math.cos(yaw), 0, -Math.sin(yaw));
-            double fwd = (mc.options.keyUp.isDown() ? 1 : 0) - (mc.options.keyDown.isDown() ? 1 : 0);
-            double side = (mc.options.keyRight.isDown() ? 1 : 0) - (mc.options.keyLeft.isDown() ? 1 : 0);
-            double vert = (mc.options.keyJump.isDown() ? 1 : 0) - (mc.options.keyShift.isDown() ? 1 : 0);
-            Vec3 dir = look.scale(fwd).add(right.scale(side)).add(0, vert, 0);
-            if (dir.lengthSqr() > 0.0001) pos = pos.add(dir.normalize().scale(SPEEDS[idx]));
-            cam.setOldPosAndRot();
-            cam.setPos(pos.x, pos.y, pos.z);
-            cam.setYRot(mc.player.getYRot());
-            cam.setXRot(mc.player.getXRot());
-            // keep your real body where it was
-            mc.player.setPos(saved.x, saved.y, saved.z);
-            mc.player.setDeltaMovement(Vec3.ZERO);
+        private static void fail(Minecraft mc, Throwable t) {
+            LOG.error("[Nova] Freecam failed and was turned off", t);
+            Settings.P.setProperty("freecam", "false");
+            try {
+                if (mc.player != null) mc.setCameraEntity(mc.player);
+            } catch (Throwable ignored) {
+            }
+            cam = null;
+            on = false;
+            Extras.toast("Freecam error - turned off (see latest.log)");
+        }
+
+        // called every rendered frame from the level render event
+        static void frame(Minecraft mc) {
+            if (!on || cam == null || mc.player == null) return;
+            try {
+                long n = System.nanoTime();
+                double dt = Math.min(0.1, (n - lastNs) / 1.0e9);
+                lastNs = n;
+                int idx = Math.floorMod(Settings.cyc("freecamSpeed", 1), SPEEDS.length);
+                double speed = SPEEDS[idx] * (mc.options.keySprint.isDown() ? 2.0 : 1.0);
+                Vec3 look = mc.player.getViewVector(1.0f);
+                double yaw = Math.toRadians(mc.player.getYRot());
+                Vec3 right = new Vec3(-Math.cos(yaw), 0, -Math.sin(yaw));
+                double fwd = (mc.options.keyUp.isDown() ? 1 : 0) - (mc.options.keyDown.isDown() ? 1 : 0);
+                double side = (mc.options.keyRight.isDown() ? 1 : 0) - (mc.options.keyLeft.isDown() ? 1 : 0);
+                double vert = (mc.options.keyJump.isDown() ? 1 : 0) - (mc.options.keyShift.isDown() ? 1 : 0);
+                Vec3 dir = look.scale(fwd).add(right.scale(side)).add(0, vert, 0);
+                Vec3 want = dir.lengthSqr() > 1.0e-4 ? dir.normalize().scale(speed) : Vec3.ZERO;
+                // ease toward the wanted speed so starting and stopping feel smooth
+                vel = vel.add(want.subtract(vel).scale(Math.min(1.0, dt * 10.0)));
+                pos = pos.add(vel.scale(dt));
+                cam.setPos(pos.x, pos.y, pos.z);
+                cam.setYRot(mc.player.getYRot());
+                cam.setXRot(mc.player.getXRot());
+                // old = current, so the camera shows exactly this frame with no tick interpolation lag
+                cam.setOldPosAndRot();
+            } catch (Throwable t) {
+                fail(mc, t);
+            }
         }
     }
 
-    private record Row(String name, String key, Runnable click, List<Row> sub, String desc) {}
+    private record Row(String name, String key, Runnable click, List<Row> sub, String desc,
+                       String skey, int min, int max, int step, int def, String unit) {}
 
     private record Hit(int y, int h, int x, int w, Row row) {}
 
@@ -1148,25 +1289,37 @@ implements ClientModInitializer {
         private static final String[] TABS = {"Render", "Entities", "Finder", "HUD", "Utility", "Waypoints", "Themes"};
         private static int tab = 0;
         private static String open = "";
-        private static int scroll = 0;
+        private static float scroll = 0f, scrollTarget = 0f, indY = -1f;
+        private static long tabAt = 0L;
+        // smooth 0..1 values for hover glow, toggle switches and dropdowns, keyed by row id
+        private static final Map<String, Float> ANIM = new HashMap<>();
         private final List<Hit> hits = new ArrayList<>();
         private final long opened = System.currentTimeMillis();
+        private long lastNs = System.nanoTime();
+        private float fade = 1f, alphaMul = 1f;
         private int x, y, w, h, top, bottom, contentH;
 
         MenuScreen() {
             super(Component.literal("Nova Client"));
+            scroll = 0f;
+            scrollTarget = 0f;
+            indY = -1f;
+            open = "";
         }
 
         private static Row row(String name, String key, String desc, Row... sub) {
-            return new Row(name, key, () -> Settings.flip(key), List.of(sub), desc);
+            return new Row(name, key, () -> Settings.flip(key), List.of(sub), desc, null, 0, 0, 0, 0, "");
         }
 
         private static Row action(String name, String desc, Runnable run) {
-            return new Row(name, null, run, List.of(), desc);
+            return new Row(name, null, run, List.of(), desc, null, 0, 0, 0, 0, "");
         }
 
-        private static final String[] STYLE = {"Outline", "Soft fill", "Filled"};
-        private static final String[] WIDTH = {"Thin", "Normal", "Thick"};
+        // a bar you click (or scroll over) to set a number
+        private static Row slider(String name, String skey, int def, int min, int max, int step, String unit, String desc) {
+            return new Row(name, null, () -> {}, List.of(), desc, skey, min, max, step, def, unit);
+        }
+
         private static final String[] NAME_SIZE = {"Tiny", "Small", "Normal", "Large"};
         private static final String[] COLOR_NAMES = {"Default", "Red", "Orange", "Yellow", "Green", "Cyan", "Blue", "Purple", "Pink", "White", "Brown"};
 
@@ -1179,7 +1332,7 @@ implements ClientModInitializer {
         private List<Row> rows() {
             if (tab == 0) return List.of(
                     row("Fullbright", "fullbright", "See clearly everywhere"),
-                    row("Block ESP", "storageEsp", "Tracers to the blocks you pick",
+                    row("Block ESP", "storageEsp", "Tracers and boxes on blocks you pick",
                             action("Pick blocks...", "Search blocks and set colors", () -> this.minecraft.gui.setScreen(new PickScreen())),
                             row("Block tracers", "blockTracers", "Lines to the nearest blocks"),
                             row("Block boxes", "blockBoxes", "Outline boxes around blocks"),
@@ -1193,13 +1346,17 @@ implements ClientModInitializer {
                             action("Preset: Storage", "Chests, barrels, spawners...", () -> Picked.addAll("minecraft:chest", "minecraft:trapped_chest", "minecraft:ender_chest",
                                     "minecraft:barrel", "minecraft:shulker_box", "minecraft:hopper", "minecraft:spawner")),
                             action("Clear all picks", "Unpick every block", Picked::clearAll)),
-                    pick("Tracer width", "tracerWidth", 1, WIDTH, "Thickness of every tracer line"),
-                    action("ESP strength: " + Settings.POWER[Settings.power], "Overall line thickness boost", () -> { Settings.power = (Settings.power + 1) % Settings.POWER.length; Settings.save(); }),
+                    slider("Box width", "boxLW", 5, 1, 12, 1, "", "Outline thickness of block, hole and chunk boxes"),
+                    slider("Box fill", "boxFill", 30, 0, 100, 5, "%", "How solid block and hole boxes look"),
+                    slider("Tracer width", "tracerLW", 3, 1, 12, 1, "", "Thickness of every tracer line"),
+                    action("ESP strength: " + Settings.POWER[Settings.power], "Multiplies every line width", () -> { Settings.power = (Settings.power + 1) % Settings.POWER.length; Settings.save(); }),
+                    action("Toggle all ESP", "Turns every ESP module on or off", () -> Menu.toggle("all", "All ESP")),
                     row("Screen markers", "markers", "Backup lines drawn on your screen"));
             if (tab == 1) return List.of(
                     row("Player ESP", "esp", "Box around other players",
-                            pick("Style", "playerStyle", 0, STYLE, "Outline keeps skins visible"),
-                            pick("Line width", "playerWidth", 1, WIDTH, "Thickness of the box outline"),
+                            slider("Fill", "playerFill", 0, 0, 100, 5, "%", "0% = outline only, so skins stay visible"),
+                            slider("Line width", "playerLW", 4, 1, 12, 1, "", "Thickness of the box outline"),
+                            slider("Range", "playerRange", 128, 16, 256, 16, "m", "How far away players are shown"),
                             pick("Color", "playerColor", 0, COLOR_NAMES, "Default uses your theme"),
                             row("Glow outline", "glow", "Vanilla glow around players"),
                             row("Name tags", "names", "Floating text above players"),
@@ -1208,13 +1365,15 @@ implements ClientModInitializer {
                             row("Show health", "nameHp", "Health in the tag")),
                     row("Player Tracers", "tracers", "Lines to other players"),
                     row("Mob ESP", "mobEsp", "Boxes on hostile mobs",
-                            pick("Style", "mobStyle", 1, STYLE, "Outline, soft or filled"),
-                            pick("Line width", "mobWidth", 1, WIDTH, "Thickness of the box outline"),
+                            slider("Fill", "mobFill", 20, 0, 100, 5, "%", "0% = outline only"),
+                            slider("Line width", "mobLW", 4, 1, 12, 1, "", "Thickness of the box outline"),
+                            slider("Range", "mobRange", 64, 16, 128, 16, "m", "How far away mobs are shown"),
                             pick("Color", "mobColor", 0, COLOR_NAMES, "Default is red"),
                             row("Mob tracers", "mobTracers", "Lines to hostile mobs")),
                     row("Item ESP", "itemEsp", "Boxes on dropped items",
-                            pick("Style", "itemStyle", 1, STYLE, "Outline, soft or filled"),
-                            pick("Line width", "itemWidth", 1, WIDTH, "Thickness of the box outline"),
+                            slider("Fill", "itemFill", 25, 0, 100, 5, "%", "0% = outline only"),
+                            slider("Line width", "itemLW", 3, 1, 12, 1, "", "Thickness of the box outline"),
+                            slider("Range", "itemRange", 48, 16, 128, 16, "m", "How far away items are shown"),
                             pick("Color", "itemColor", 0, COLOR_NAMES, "Default is mint green")),
                     row("Player Alert", "alert", "Warns when someone is near"));
             if (tab == 2) return List.of(
@@ -1245,8 +1404,8 @@ implements ClientModInitializer {
                     row("Session timer", "timer", "How long you have been playing"),
                     row("Crosshair", "crosshair", "Themed crosshair on screen"));
             if (tab == 4) return List.of(
-                    row("Freecam", "freecam", "Fly the camera, body stays put",
-                            pick("Speed", "freecamSpeed", 1, Freecam.NAMES, "How fast the camera flies")),
+                    row("Freecam", "freecam", "Fly the camera, your body stays put",
+                            pick("Speed", "freecamSpeed", 1, Freecam.NAMES, "Hold Sprint to go twice as fast")),
                     row("Auto Sprint", "sprint", "Always sprint while walking"),
                     row("Zoom", "zoom", "Hold C to zoom in"),
                     row("FPS Booster", "fps", "Lower render distance, no shadows"),
@@ -1254,7 +1413,8 @@ implements ClientModInitializer {
                     action("FOV: " + this.minecraft.options.fov().get(), "Click to cycle 70 / 90 / 100 / 110", () -> {
                         int cur = this.minecraft.options.fov().get();
                         this.minecraft.options.fov().set(cur < 90 ? 90 : cur < 100 ? 100 : cur < 110 ? 110 : 70);
-                    }));
+                    }),
+                    action("Keybinds", "Every ESP has a key: Options > Controls > Key Binds", () -> Extras.toast("Options > Controls > Key Binds > Nova Client")));
             if (tab == 5) return List.of(
                     row("Show waypoints", "waypoints", "Boxes and beams at saved spots"),
                     action("Add waypoint here", "Saves your current position", () -> Waypoints.add(this.minecraft.player.blockPosition())),
@@ -1274,77 +1434,181 @@ implements ClientModInitializer {
 
         protected void init() {}
 
+        private static float ease(float p) {
+            float q = 1f - p;
+            return 1f - q * q * q;
+        }
+
+        // colour with the current fade applied
+        private int c(int argb) {
+            int a = (int)(((argb >>> 24) & 0xFF) * Math.max(0f, Math.min(1f, alphaMul)));
+            return a << 24 | (argb & 0xFFFFFF);
+        }
+
+        private static int mix(int a, int b, float t) {
+            t = Math.max(0f, Math.min(1f, t));
+            int r = 0;
+            for (int s = 24; s >= 0; s -= 8) {
+                int ca = (a >>> s) & 0xFF;
+                int cb = (b >>> s) & 0xFF;
+                r |= ((int)(ca + (cb - ca) * t) & 0xFF) << s;
+            }
+            return r;
+        }
+
+        private float anim(String id, float target, float dt) {
+            float v = ANIM.getOrDefault(id, target);
+            v += (target - v) * Math.min(1f, dt * 14f);
+            if (Math.abs(target - v) < 0.004f) v = target;
+            ANIM.put(id, v);
+            return v;
+        }
+
+        private void txt(GuiGraphicsExtractor g, String s, int tx, int ty, int color, boolean shadow) {
+            int cc = c(color);
+            if ((cc >>> 24) < 16) return;
+            g.text(this.font, s, tx, ty, cc, shadow);
+        }
+
         @Override
         public void extractRenderState(GuiGraphicsExtractor g, int mx, int my, float delta) {
             super.extractRenderState(g, mx, my, delta);
-            float t = Math.min(1f, (System.currentTimeMillis() - opened) / 180f);
+            long now = System.currentTimeMillis();
+            long ns = System.nanoTime();
+            float dt = Math.min(0.1f, (ns - lastNs) / 1.0e9f);
+            lastNs = ns;
+            fade = ease(Math.min(1f, (now - opened) / 200f));
+            alphaMul = fade;
             int accent = Settings.accent();
-            w = Math.min(this.width - 16, 480);
-            h = Math.min(this.height - 16, 330);
+            w = Math.min(this.width - 16, 520);
+            h = Math.min(this.height - 16, 340);
             x = (this.width - w) / 2;
-            y = (this.height - h) / 2 + (int)((1 - t) * (1 - t) * 30);
-            Radar.round(g, x - 1, y - 1, w + 2, h + 2, accent);
-            Radar.round(g, x, y, w, h, 0xFF101016);
-            Radar.round(g, x + 4, y + 4, 86, h - 8, 0xFF181822);
-            g.text(this.font, "NOVA", x + 14, y + 12, accent, true);
-            g.text(this.font, "CLIENT", x + 14, y + 23, 0xFF8888AA, false);
+            y = (this.height - h) / 2;
+            Radar.round(g, x - 1, y - 1, w + 2, h + 2, c(accent));
+            Radar.round(g, x, y, w, h, c(0xFF101016));
+            Radar.round(g, x + 4, y + 4, 86, h - 8, c(0xFF181822));
+            txt(g, "NOVA", x + 14, y + 12, accent, true);
+            txt(g, "CLIENT", x + 14, y + 23, 0xFF8888AA, false);
+
+            // sidebar: hover glow, a pill that slides to the selected tab, then the labels
             for (int i = 0; i < TABS.length; i++) {
                 int ty = y + 40 + i * 24;
-                if (i == tab) Radar.round(g, x + 8, ty, 78, 20, accent);
-                else if (mx >= x + 8 && mx < x + 86 && my >= ty && my < ty + 20) Radar.round(g, x + 8, ty, 78, 20, 0xFF2A2A38);
-                g.text(this.font, TABS[i], x + 18, ty + 6, 0xFFFFFFFF, i == tab);
-                g.fill(x + 11, ty + 6, x + 13, ty + 14, i == tab ? 0xFFFFFFFF : accent);
+                boolean hv = mx >= x + 8 && mx < x + 86 && my >= ty && my < ty + 20;
+                float hov = anim("t" + i, hv && i != tab ? 1f : 0f, dt);
+                if (hov > 0.02f) Radar.round(g, x + 8, ty, 78, 20, c(mix(0xFF181822, 0xFF2A2A38, hov)));
             }
-            g.text(this.font, TABS[tab], x + 100, y + 10, accent, true);
-            g.fill(x + 98, y + 24, x + w - 8, y + 25, 0xFF2A2A38);
+            float target = y + 40 + tab * 24;
+            if (indY < 0f) indY = target;
+            indY += (target - indY) * Math.min(1f, dt * 16f);
+            Radar.round(g, x + 8, (int)indY, 78, 20, c(accent));
+            for (int i = 0; i < TABS.length; i++) {
+                int ty = y + 40 + i * 24;
+                float hov = ANIM.getOrDefault("t" + i, 0f);
+                boolean sel = i == tab;
+                txt(g, TABS[i], x + 18 + (int)(hov * 3), ty + 6, sel ? 0xFFFFFFFF : mix(0xFF9999AA, 0xFFFFFFFF, hov), sel);
+                g.fill(x + 11, ty + 6, x + 13, ty + 14, c(sel ? 0xFFFFFFFF : accent));
+            }
+
+            txt(g, TABS[tab], x + 100, y + 10, accent, true);
+            g.fill(x + 98, y + 24, x + w - 8, y + 25, c(0xFF2A2A38));
             top = y + 30;
             bottom = y + h - 18;
-            int cx = x + 98, cw = w - 106;
+            int cx = x + 98, cw = w - 108;
             hits.clear();
-            int ry = top - scroll;
+            scroll += (scrollTarget - scroll) * Math.min(1f, dt * 16f);
+            if (Math.abs(scrollTarget - scroll) < 0.4f) scroll = scrollTarget;
+            long elapsed = now - Math.max(opened, tabAt);
+            int ry = top - (int)scroll;
             int total = 0;
-            for (Row r : rows()) {
+            int order = 0;
+            List<Row> rs = rows();
+            for (int i = 0; i < rs.size(); i++) {
+                Row r = rs.get(i);
+                String id = tab + ":" + i;
                 total += 28;
-                ry = drawRow(g, r, cx, ry, cw, mx, my);
-                if (!r.sub().isEmpty() && open.equals(r.name())) {
-                    for (Row child : r.sub()) {
-                        total += 28;
-                        ry = drawRow(g, child, cx + 14, ry, cw - 14, mx, my);
+                ry = drawRow(g, r, cx, ry, cw, mx, my, id, order++, elapsed, dt, 1f, 0);
+                if (!r.sub().isEmpty()) {
+                    float oa = anim(id + "o", open.equals(r.name()) ? 1f : 0f, dt);
+                    if (oa > 0.02f) {
+                        for (int j = 0; j < r.sub().size(); j++) {
+                            total += 28;
+                            ry = drawRow(g, r.sub().get(j), cx + 14, ry, cw - 14, mx, my, id + "." + j, order++, elapsed, dt, oa, 16);
+                        }
                     }
                 }
             }
+            alphaMul = fade;
             contentH = total;
             int view = bottom - top;
-            scroll = Math.max(0, Math.min(scroll, Math.max(0, contentH - view)));
+            float maxScroll = Math.max(0, contentH - view);
+            scrollTarget = Math.max(0f, Math.min(scrollTarget, maxScroll));
+            scroll = Math.max(0f, Math.min(scroll, maxScroll));
             if (contentH > view) {
                 int barH = Math.max(16, view * view / contentH);
-                int barY = top + (view - barH) * scroll / Math.max(1, contentH - view);
-                g.fill(x + w - 6, top, x + w - 4, bottom, 0xFF22222E);
-                g.fill(x + w - 6, barY, x + w - 4, barY + barH, accent);
+                int barY = top + (int)((view - barH) * scroll / Math.max(1f, maxScroll));
+                g.fill(x + w - 6, top, x + w - 4, bottom, c(0xFF22222E));
+                g.fill(x + w - 6, barY, x + w - 4, barY + barH, c(accent));
             }
-            g.text(this.font, "Right-click or + for options  |  scroll for more", x + 100, y + h - 12, 0xFF666677, false);
+            txt(g, "Right-click or + for options  |  click a bar to set it  |  scroll", x + 100, y + h - 12, 0xFF666677, false);
         }
 
-        private int drawRow(GuiGraphicsExtractor g, Row r, int rx, int ry, int rw, int mx, int my) {
+        private int drawRow(GuiGraphicsExtractor g, Row r, int rx, int ry, int rw, int mx, int my,
+                            String id, int order, long elapsed, float dt, float sa, int slide) {
             if (ry < top || ry + 26 > bottom) return ry + 28;
+            float p = ease(Math.max(0f, Math.min(1f, (elapsed - order * 28L) / 220f)));
+            alphaMul = fade * p * sa;
+            int bx = rx + (int)((1f - p) * 26f) + (int)((1f - sa) * slide);
+            int accent = Settings.accent();
             boolean hover = mx >= rx && mx < rx + rw && my >= ry && my < ry + 26;
-            Radar.round(g, rx, ry, rw, 26, hover ? 0xFF2A2A38 : 0xFF1C1C27);
+            float hv = anim(id + "h", hover ? 1f : 0f, dt);
             boolean on = r.key() != null && Settings.get(r.key());
-            if (on) g.fill(rx + 1, ry + 6, rx + 3, ry + 20, Settings.accent());
-            g.text(this.font, r.name(), rx + 9, ry + 5, 0xFFEEEEEE, false);
+            float sw = anim(id + "s", on ? 1f : 0f, dt);
+            int bg = mix(mix(0xFF1C1C27, 0xFF2A2A38, hv), 0xFF000000 | (accent & 0xFFFFFF), 0.14f * sw);
+            Radar.round(g, bx, ry, rw, 26, c(bg));
+            if (sw > 0.02f) {
+                int bar = (int)(14 * sw);
+                g.fill(bx + 1, ry + 13 - bar / 2, bx + 3, ry + 13 + bar / 2, c(accent));
+            }
+            txt(g, r.name(), bx + 9, ry + 5, 0xFFEEEEEE, false);
             if (r.desc() != null) {
                 String d = r.desc();
-                while (d.length() > 3 && this.font.width(d) > rw - 70) d = d.substring(0, d.length() - 1);
-                g.text(this.font, d, rx + 9, ry + 16, 0xFF77778A, false);
+                int maxW = rw - (r.skey() != null ? 160 : 74);
+                while (d.length() > 3 && this.font.width(d) > maxW) d = d.substring(0, d.length() - 1);
+                txt(g, d, bx + 9, ry + 16, 0xFF77778A, false);
             }
-            if (!r.sub().isEmpty()) g.text(this.font, open.equals(r.name()) ? "-" : "+", rx + rw - 44, ry + 9, 0xFF9999AA, false);
-            else if (r.key() == null) g.text(this.font, ">", rx + rw - 14, ry + 9, Settings.accent(), false);
-            if (r.key() != null) {
-                Radar.round(g, rx + rw - 30, ry + 8, 24, 10, on ? Settings.accent() : 0xFF3A3A46);
-                Radar.round(g, rx + rw - (on ? 15 : 29), ry + 9, 8, 8, 0xFFFFFFFF);
+            if (r.skey() != null) {
+                int v = Settings.cyc(r.skey(), r.def());
+                int tx = bx + rw - 104;
+                float frac = Math.max(0f, Math.min(1f, (v - r.min()) / (float)(r.max() - r.min())));
+                int fillW = (int)(92 * frac);
+                g.fill(tx, ry + 12, tx + 92, ry + 15, c(0xFF3A3A46));
+                g.fill(tx, ry + 12, tx + fillW, ry + 15, c(accent));
+                Radar.round(g, tx + fillW - 3, ry + 9, 6, 9, c(0xFFFFFFFF));
+                String vs = v + r.unit();
+                txt(g, vs, tx - 8 - this.font.width(vs), ry + 9, 0xFFFFFFFF, false);
+            } else {
+                if (!r.sub().isEmpty()) {
+                    float oa = ANIM.getOrDefault(id + "o", 0f);
+                    txt(g, oa > 0.5f ? "-" : "+", bx + rw - 48, ry + 9, 0xFF9999AA, false);
+                } else if (r.key() == null) {
+                    txt(g, ">", bx + rw - 14 + (int)(hv * 3), ry + 9, accent, false);
+                }
+                if (r.key() != null) {
+                    Radar.round(g, bx + rw - 34, ry + 7, 26, 12, c(mix(0xFF3A3A46, 0xFF000000 | (accent & 0xFFFFFF), sw)));
+                    Radar.round(g, bx + rw - 33 + (int)(14 * sw), ry + 8, 10, 10, c(0xFFFFFFFF));
+                }
             }
+            alphaMul = fade;
             hits.add(new Hit(ry, 26, rx, rw, r));
             return ry + 28;
+        }
+
+        private static void setSlider(Row r, Hit hh, double mx) {
+            int tx = hh.x() + hh.w() - 104;
+            double frac = Math.max(0.0, Math.min(1.0, (mx - tx) / 92.0));
+            int steps = Math.max(1, (r.max() - r.min()) / r.step());
+            int v = r.min() + (int)Math.round(frac * steps) * r.step();
+            Settings.setCyc(r.skey(), Math.max(r.min(), Math.min(r.max(), v)));
         }
 
         @Override
@@ -1353,16 +1617,24 @@ implements ClientModInitializer {
             for (int i = 0; i < TABS.length; i++) {
                 int ty = y + 40 + i * 24;
                 if (mx >= x + 8 && mx < x + 86 && my >= ty && my < ty + 20) {
-                    tab = i;
-                    open = "";
-                    scroll = 0;
+                    if (i != tab) {
+                        tab = i;
+                        open = "";
+                        scroll = 0f;
+                        scrollTarget = 0f;
+                        tabAt = System.currentTimeMillis();
+                    }
                     return true;
                 }
             }
             for (Hit hh : List.copyOf(hits)) {
                 if (mx < hh.x() || mx > hh.x() + hh.w() || my < hh.y() || my >= hh.y() + hh.h()) continue;
                 Row r = hh.row();
-                boolean plus = mx >= hh.x() + hh.w() - 56 && mx < hh.x() + hh.w() - 34;
+                if (r.skey() != null) {
+                    if (mx >= hh.x() + hh.w() - 112) setSlider(r, hh, mx);
+                    return true;
+                }
+                boolean plus = mx >= hh.x() + hh.w() - 60 && mx < hh.x() + hh.w() - 38;
                 // right click, the +/- sign, or a row with no switch opens its dropdown
                 if (!r.sub().isEmpty() && (event.button() == 1 || r.key() == null || plus)) {
                     open = open.equals(r.name()) ? "" : r.name();
@@ -1376,7 +1648,17 @@ implements ClientModInitializer {
 
         @Override
         public boolean mouseScrolled(double mx, double my, double sx, double sy) {
-            scroll = Math.max(0, scroll - (int)Math.signum(sy) * 28);
+            // scrolling over a bar nudges its value, anywhere else scrolls the list
+            for (Hit hh : List.copyOf(hits)) {
+                Row r = hh.row();
+                if (r.skey() == null) continue;
+                if (mx < hh.x() || mx > hh.x() + hh.w() || my < hh.y() || my >= hh.y() + hh.h()) continue;
+                int cur = Settings.cyc(r.skey(), r.def());
+                int next = cur + (sy > 0 ? r.step() : -r.step());
+                Settings.setCyc(r.skey(), Math.max(r.min(), Math.min(r.max(), next)));
+                return true;
+            }
+            scrollTarget = Math.max(0f, scrollTarget - (float)Math.signum(sy) * 42f);
             return true;
         }
 
@@ -1556,17 +1838,25 @@ implements ClientModInitializer {
             save();
         }
 
-        // line thickness for one module (prefix like "player"), scaled by the ESP strength setting
-        static float widthOf(String prefix) {
-            int w = Math.floorMod(cyc(prefix + "Width", 1), 3);
-            float base = w == 0 ? 1.5f : w == 1 ? 3f : 5f;
-            return base * (power == 0 ? 0.8f : power == 1 ? 1.0f : 1.3f);
+        // ESP strength multiplier on every line width
+        static float mult() {
+            return power == 0 ? 0.8f : power == 1 ? 1.0f : 1.3f;
         }
 
-        // 0 = outline only, so skins and blocks stay visible
-        static int fillOf(String prefix, int def) {
-            int st = Math.floorMod(cyc(prefix + "Style", def), 3);
-            return st == 0 ? 0 : st == 1 ? 0x38 : 0x78;
+        // line thickness for one module (prefix like "player"), set by its slider and scaled by ESP strength
+        static float widthOf(String prefix) {
+            int def = prefix.equals("tracer") || prefix.equals("item") ? 3 : 4;
+            return Math.max(1, cyc(prefix + "LW", def)) * mult();
+        }
+
+        // fill opacity for one module from its slider (percent). 0 = outline only, so skins and blocks stay visible
+        static int fillOf(String prefix, int defPct) {
+            int pct = cyc(prefix + "Fill", defPct);
+            return pct <= 0 ? 0 : Math.min(255, pct * 255 / 100);
+        }
+
+        static double rangeOf(String prefix, int def) {
+            return Math.max(8, cyc(prefix + "Range", def));
         }
 
         static int colorOf(String prefix, int def) {
@@ -1579,13 +1869,14 @@ implements ClientModInitializer {
             return sizes[Math.floorMod(cyc("nameSize", 1), sizes.length)];
         }
 
-        // outline thickness and fill opacity for every ESP box
+        // outline thickness for block, hole and chunk boxes
         static float lineW() {
-            return power == 0 ? 2.5f : power == 1 ? 4f : 6f;
+            return Math.max(1, cyc("boxLW", 5)) * mult();
         }
 
         static int fillA() {
-            return power == 0 ? 0x45 : power == 1 ? 0x78 : 0xA8;
+            int pct = cyc("boxFill", 30);
+            return pct <= 0 ? 0 : Math.min(255, pct * 255 / 100);
         }
 
         static int accent() {
@@ -1599,6 +1890,13 @@ implements ClientModInitializer {
 
         static void flip(String key) {
             P.setProperty(key, String.valueOf(!get(key)));
+            apply();
+            save();
+            Visuals.reset();
+        }
+
+        static void setMany(String[] keys, boolean value) {
+            for (String k : keys) P.setProperty(k, String.valueOf(value));
             apply();
             save();
             Visuals.reset();
@@ -1636,6 +1934,8 @@ implements ClientModInitializer {
             } catch (IOException | NumberFormatException e) {
                 LOG.warn("[Nova] could not load settings", e);
             }
+            // freecam never starts switched on
+            P.setProperty("freecam", "false");
             apply();
         }
 
