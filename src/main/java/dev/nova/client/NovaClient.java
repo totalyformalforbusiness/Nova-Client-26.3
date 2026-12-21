@@ -146,8 +146,9 @@ implements ClientModInitializer {
                 {"esp", "Player ESP"}, {"tracers", "Tracers"}, {"storageEsp", "Block ESP"}, {"mobEsp", "Mob ESP"},
                 {"itemEsp", "Item ESP"}, {"hole", "Hole ESP"}, {"susChunk", "Sus Chunk"}, {"lights", "Light Finder"},
                 {"geode", "Geode Finder"}, {"freecam", "Freecam"}, {"fullbright", "Fullbright"}, {"all", "All ESP"}};
-        // default keys: numpad 1-9 and 0. -1 means unbound. Change them in Options > Controls > Key Binds
-        private static final int[] DEFAULTS = {321, 322, 323, 324, 325, 326, 327, 328, -1, 329, -1, 320};
+        // default keys: numpad 1-9 and 0, plus numpad . and +. Every key needs a real code (never -1, that crashes the key check).
+        // Change them in Options > Controls > Key Binds
+        private static final int[] DEFAULTS = {321, 322, 323, 324, 325, 326, 327, 328, 330, 329, 334, 320};
         private static final KeyMapping[] KEYS = new KeyMapping[BINDS.length];
         static final String[] ALL = {"esp", "tracers", "storageEsp", "mobEsp", "itemEsp", "hole", "lights", "geode", "susChunk"};
 
@@ -158,7 +159,7 @@ implements ClientModInitializer {
             KeyMapping.Category category = KeyMapping.Category.register((Identifier)Identifier.fromNamespaceAndPath((String)"nova", (String)"nova_client"));
             openKey = KeyMappingHelper.registerKeyMapping((KeyMapping)new KeyMapping("key.nova.open_menu", InputConstants.Type.KEYBOARD, 229, category));
             for (int i = 0; i < BINDS.length; i++) {
-                KEYS[i] = KeyMappingHelper.registerKeyMapping(new KeyMapping("Nova - " + BINDS[i][1], InputConstants.Type.KEYBOARD, DEFAULTS[i], category));
+                KEYS[i] = KeyMappingHelper.registerKeyMapping(new KeyMapping("Nova key - " + BINDS[i][1], InputConstants.Type.KEYBOARD, DEFAULTS[i], category));
             }
             ClientTickEvents.END_CLIENT_TICK.register(client -> {
                 while (openKey.consumeClick()) {
