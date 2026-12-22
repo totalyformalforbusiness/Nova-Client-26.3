@@ -428,7 +428,7 @@ implements ClientModInitializer {
 
         public static List<Result> top(int n) {
             ArrayList<Result> all = new ArrayList<Result>(RESULTS.values());
-            all.sort(Comparator.comparingDouble(Result::score).reversed());
+            all.sort(Comparator.comparingDouble(Result::score).reversed().thenComparingInt(Result::chunkX).thenComparingInt(Result::chunkZ));
             return all.subList(0, Math.min(n, all.size()));
         }
 
@@ -464,6 +464,10 @@ implements ClientModInitializer {
         private static Vec3 look = new Vec3(0, 0, 1);
         private static boolean warned = false;
 
+        // everything the screen tracers draw this frame; filled while the world is drawn, read by the HUD
+        private static final List<Tgt> SCREEN = new ArrayList<>();
+        private static final List<Box2> BOXES = new ArrayList<>();
+
         static void reset() {
             FOUND.clear();
             cursor = 0;
@@ -475,7 +479,7 @@ implements ClientModInitializer {
                     lastLevel = client.level;
                     reset();
                 }
-                if (client.player == null || client.level == null || !(Settings.storageEsp || Settings.lights)) {
+                if (client.player == null || client.level == null || !(Settings.storageEsp || Settings.lights || Settings.get("spawnerEsp"))) {
                     FOUND.clear();
                     return;
                 }
@@ -514,7 +518,7 @@ implements ClientModInitializer {
                             Block block = state.getBlock();
                             if (!wanted(block, state.getLightEmission())) continue;
                             boolean light = Settings.lights && isLight(block, state.getLightEmission());
-                            int color = light && !(Settings.storageEsp && Picked.BLOCKS.contains(block)) ? 0xFFFFE066 : Picked.color(block);
+                            int color = block == Blocks.SPAWNER && Settings.get("spawnerEsp") ? 0xFFFF3B3B : light && !(Settings.storageEsp && Picked.BLOCKS.contains(block)) ? 0xFFFFE066 : Picked.color(block);
                             out.add(new StorageEntry(new BlockPos(cx * 16 + x, baseY + y, cz * 16 + z),
                                     color, 0x35000000 | color & 0xFFFFFF, Picked.id(block).replace("minecraft:", ""),
                                     light && !(Settings.storageEsp && Picked.BLOCKS.contains(block))));
@@ -535,18 +539,18 @@ implements ClientModInitializer {
         }
 
         private static boolean wanted(Block b, int emission) {
-            return Settings.storageEsp && Picked.BLOCKS.contains(b) || Settings.lights && isLight(b, emission);
+            return Settings.storageEsp && Picked.BLOCKS.contains(b) || Settings.lights && isLight(b, emission) || Settings.get("spawnerEsp") && b == Blocks.SPAWNER;
         }
 
         private static void text(String t, Vec3 at, int color, float scale) {
             // text grows with distance, so labels stay readable from far away
-            float s = scale * (float)Math.min(7.0, Math.max(1.0, at.distanceTo(eye) / 14.0));
+            float s = scale * (float)Math.min(3.5, Math.max(1.0, at.distanceTo(eye) / 24.0));
             Gizmos.billboardText(t, at, TextGizmo.Style.forColorAndCentered(color).withScale(s)).setAlwaysOnTop();
         }
 
-        // boxes grow with distance, otherwise a far block or player shrinks to a dot you cannot see
+        // boxes keep their real size (growing them with distance looked wrong); far targets get a screen marker instead
         private static double boost(Vec3 at) {
-            return Math.min(1.6, Math.max(0.0, (at.distanceTo(eye) - 20.0) * 0.015));
+            return 0.0;
         }
 
         private static void box(AABB box, int color) {
@@ -555,13 +559,25 @@ implements ClientModInitializer {
 
         // fill 0 = outline only (you can see the skin / block), higher = more see-through color
         private static void box(AABB box, int color, int fill, float width) {
+            box(box, color, fill, width, null);
+        }
+
+        // Every ESP box goes through here. It is drawn on the screen (a rectangle that is always visible through walls,
+        // never smaller than "Min box size", with an optional label) and, if "World boxes" is on, also as a 3D wireframe.
+        private static void box(AABB box, int color, int fill, float width, String label) {
+            // big boxes (a chunk hotspot, a geode) are volumes you walk around and stand inside. A screen rectangle jumps around
+            // when some corners are behind you, so these are drawn only as steady 3D outlines, with no fill and no pulsing.
+            boolean big = Math.max(Math.max(box.maxX - box.minX, box.maxY - box.minY), box.maxZ - box.minZ) > 3.0;
+            if (!big && Settings.get("espScreen") && BOXES.size() < 700) {
+                BOXES.add(new Box2(box, color, fill, Math.max(2, Math.round(width * 0.6f)), label));
+            }
+            if (!Settings.get("espWorld") && !big) return;
             int rgb = color & 0xFFFFFF;
-            if (fill <= 0) {
+            if (fill <= 0 || big) {
                 Gizmos.cuboid(box, GizmoStyle.stroke(0xFF000000 | rgb, width)).setAlwaysOnTop();
                 return;
             }
-            double pulse = 0.85 + 0.15 * Math.sin(System.currentTimeMillis() / 180.0);
-            int alpha = Math.min(255, (int)(fill * pulse));
+            int alpha = Math.min(255, fill);
             Gizmos.cuboid(box, GizmoStyle.strokeAndFill(0xFF000000 | rgb, width, alpha << 24 | rgb)).setAlwaysOnTop();
         }
 
@@ -577,8 +593,16 @@ implements ClientModInitializer {
             return eye.add(look.scale(dist));
         }
 
+        // tracers are drawn on the screen (always from the crosshair, any distance, any thickness).
+        // The old 3D line can still be switched on with "World lines".
         private static void tracer(Vec3 to, int color, float width) {
-            line(origin(to), to, color, width);
+            if (Settings.get("tracerWorld")) line(origin(to), to, color, width);
+            if (Settings.get("tracerScreen") && SCREEN.size() < 300) SCREEN.add(new Tgt(to, color, (int)to.distanceTo(eye) + "m", true));
+        }
+
+        // a marker only, no line
+        private static void pin(Vec3 to, int color, String label) {
+            if (Settings.get("tracerMark") && SCREEN.size() < 300) SCREEN.add(new Tgt(to, color, label, false));
         }
 
         private static void render() {
@@ -598,6 +622,8 @@ implements ClientModInitializer {
             if (player == null || mc.level == null) return;
             // freecam moves the camera every frame, so it is updated here, before anything is drawn
             Freecam.frame(mc);
+            SCREEN.clear();
+            BOXES.clear();
             // interpolate between ticks so nothing stutters when you jump or move
             float pt = mc.getDeltaTracker().getGameTimeDeltaPartialTick(true);
             int accent = Settings.accent();
@@ -608,7 +634,7 @@ implements ClientModInitializer {
             float lw = Settings.lineW();
             float tw = Settings.widthOf("tracer");
 
-            if (Settings.storageEsp || Settings.lights) {
+            if (Settings.storageEsp || Settings.lights || Settings.get("spawnerEsp")) {
                 List<StorageEntry> all = new ArrayList<>();
                 for (List<StorageEntry> list : FOUND.values()) all.addAll(list);
                 all.sort(Comparator.comparingDouble((StorageEntry e) -> e.pos().distSqr(pp)));
@@ -621,7 +647,7 @@ implements ClientModInitializer {
                     } else {
                         if (picks >= 600) continue;
                         Vec3 c = Vec3.atCenterOf(e.pos());
-                        if (Settings.blockBoxes) box(new AABB(e.pos()).inflate(0.03 + boost(c)), e.stroke());
+                        if (Settings.blockBoxes) box(new AABB(e.pos()).inflate(0.03), e.stroke(), Settings.fillA(), Settings.lineW(), picks < 12 ? e.name() + " " + (int)Math.sqrt(e.pos().distSqr(pp)) + "m" : null);
                         if (Settings.blockTracers && picks < Settings.cyc("tracerMax", 24)) tracer(c, e.stroke(), tw);
                         if (picks < 3) {
                             text(e.name() + " " + (int)Math.sqrt(e.pos().distSqr(pp)) + "m", c.add(0, 1.1, 0), 0xFFFFFFFF, 0.8f);
@@ -646,10 +672,11 @@ implements ClientModInitializer {
                         // thin column from bedrock to the sky, visible from anywhere
                         Gizmos.cuboid(new AABB(x, worldMin, z, x + 16, worldMax, z + 16), GizmoStyle.stroke(0xFF000000 | color & 0xFFFFFF, lw * 0.5f)).setAlwaysOnTop();
                         // thick box around the hotspot itself
-                        box(new AABB(x, y0, z, x + 16, y1, z + 16), color, Settings.fillOf("chunk", 12), lw * 1.2f);
+                        box(new AABB(x, y0, z, x + 16, y1, z + 16), color, Settings.fillOf("chunk", 12), lw * 1.2f, SusChunkModule.title(r.score()));
                         if (Settings.get("chunkBeam")) line(new Vec3(x + 8, worldMin, z + 8), new Vec3(x + 8, worldMax, z + 8), color, lw * 0.6f);
                     }
                     if (Settings.get("chunkTracer") && rank == 0) tracer(new Vec3(x + 8, mid, z + 8), color, tw);
+                    pin(new Vec3(x + 8, mid, z + 8), color, SusChunkModule.title(r.score()) + " " + (int)Math.sqrt(Math.pow(x + 8 - eye.x, 2) + Math.pow(z + 8 - eye.z, 2)) + "m");
                     rank++;
                     if (!Settings.chunkLabels || !Settings.chunkBoxes) continue;
                     Vec3 at = new Vec3(x + 8, y1 + 3, z + 8);
@@ -678,9 +705,15 @@ implements ClientModInitializer {
                 if (p.distanceTo(eye) > playerRange) continue;
                 int pc = Settings.colorOf("player", accent);
                 if (Settings.esp) {
-                    box(new AABB(p.x - 0.4, p.y - 0.02, p.z - 0.4, p.x + 0.4, p.y + other.getBbHeight() + 0.05, p.z + 0.4).inflate(boost(p)),
-                            pc, Settings.fillOf("player", 0), Settings.widthOf("player"));
+                    String plabel = null;
                     if (Settings.names) {
+                        plabel = self ? "You" : other.getName().getString();
+                        if (Settings.get("nameDist")) plabel += "  " + (int)p.distanceTo(eye) + "m";
+                        if (Settings.get("nameHp")) plabel += "  " + (int)other.getHealth() + " hp";
+                    }
+                    box(new AABB(p.x - 0.4, p.y - 0.02, p.z - 0.4, p.x + 0.4, p.y + other.getBbHeight() + 0.05, p.z + 0.4),
+                            pc, Settings.fillOf("player", 0), Settings.widthOf("player"), plabel);
+                    if (Settings.names && Settings.get("espWorld")) {
                         float sc = Settings.nameScale();
                         int hp = (int)other.getHealth();
                         int hpColor = hp >= 14 ? 0xFF55FF55 : hp >= 7 ? 0xFFFFDD55 : 0xFFFF5555;
@@ -707,7 +740,8 @@ implements ClientModInitializer {
                     if (n++ >= 40) break;
                     Vec3 p = m.getPosition(pt);
                     double hw = m.getBbWidth() / 2.0;
-                    box(new AABB(p.x - hw, p.y, p.z - hw, p.x + hw, p.y + m.getBbHeight(), p.z + hw).inflate(boost(p)), mcol, mfill, mlw);
+                    box(new AABB(p.x - hw, p.y, p.z - hw, p.x + hw, p.y + m.getBbHeight(), p.z + hw), mcol, mfill, mlw,
+                            m.getName().getString() + " " + (int)p.distanceTo(eye) + "m");
                     if (Settings.get("mobTracers")) tracer(p.add(0, m.getBbHeight() / 2, 0), mcol, tw * 0.8f);
                 }
             }
@@ -723,9 +757,44 @@ implements ClientModInitializer {
                 for (ItemEntity ie : items) {
                     if (n++ >= 30) break;
                     Vec3 p = ie.getPosition(pt);
-                    box(new AABB(p.x - 0.25, p.y, p.z - 0.25, p.x + 0.25, p.y + 0.5, p.z + 0.25).inflate(boost(p)), icol, ifill, ilw);
+                    box(new AABB(p.x - 0.25, p.y, p.z - 0.25, p.x + 0.25, p.y + 0.5, p.z + 0.25), icol, ifill, ilw,
+                            n <= 8 ? ie.getItem().getHoverName().getString() + " x" + ie.getItem().getCount() : null);
                     if (Settings.get("itemTracers")) tracer(p.add(0, 0.25, 0), icol, tw * 0.8f);
                     if (n <= 8) text(ie.getItem().getHoverName().getString() + " x" + ie.getItem().getCount(), p.add(0, 0.9, 0), icol, 0.7f);
+                }
+            }
+            if (Settings.get("trajectory")) {
+                ItemStack held = player.getMainHandItem();
+                double speed = 0.0, grav = 0.03;
+                if (held.is(Items.BOW)) {
+                    int use = player.getTicksUsingItem();
+                    float f = use / 20.0f;
+                    f = Math.min(1.0f, (f * f + f * 2.0f) / 3.0f);
+                    if (use > 0) {
+                        speed = f * 3.0;
+                        grav = 0.05;
+                    }
+                } else if (held.is(Items.ENDER_PEARL) || held.is(Items.SNOWBALL) || held.is(Items.EGG)) {
+                    speed = 1.5;
+                }
+                if (speed > 0.0) {
+                    Vec3 tpos = player.getEyePosition(pt).subtract(0, 0.1, 0);
+                    Vec3 tvel = player.getViewVector(pt).scale(speed);
+                    Vec3 dm = player.getDeltaMovement();
+                    tvel = tvel.add(dm.x, 0.0, dm.z);
+                    for (int i = 0; i < 160; i++) {
+                        Vec3 next = tpos.add(tvel);
+                        BlockPos tbp = BlockPos.containing(next.x, next.y, next.z);
+                        boolean landed = !mc.level.getBlockState(tbp).getCollisionShape(mc.level, tbp).isEmpty();
+                        line(tpos, next, 0xFFFFFFFF, Math.max(2f, lw * 0.5f));
+                        tpos = next;
+                        if (landed) {
+                            box(new AABB(tpos.x - 0.3, tpos.y - 0.3, tpos.z - 0.3, tpos.x + 0.3, tpos.y + 0.3, tpos.z + 0.3), 0xFFFF5555, 60, lw);
+                            break;
+                        }
+                        tvel = tvel.scale(0.99).add(0, -grav, 0);
+                        if (tpos.y < mc.level.getMinSectionY() * 16 - 8) break;
+                    }
                 }
             }
             if (Settings.geode) {
@@ -736,15 +805,17 @@ implements ClientModInitializer {
                 for (Extras.Geode ge : geodes) {
                     if (n++ >= 8) break;
                     Vec3 c = Vec3.atCenterOf(ge.pos());
-                    box(new AABB(c.x - 3.5, c.y - 3.5, c.z - 3.5, c.x + 3.5, c.y + 3.5, c.z + 3.5), gcol, Settings.fillOf("geode", 15), Settings.widthOf("geode"));
+                    box(new AABB(c.x - 3.5, c.y - 3.5, c.z - 3.5, c.x + 3.5, c.y + 3.5, c.z + 3.5), gcol, Settings.fillOf("geode", 15), Settings.widthOf("geode"),
+                            "GEODE " + (int)c.distanceTo(eye) + "m");
                     if (Settings.get("geodeTracers")) tracer(c, gcol, tw);
+                    pin(c, gcol, "GEODE " + (int)c.distanceTo(eye) + "m");
                     text("GEODE " + (int)c.distanceTo(eye) + "m  (" + ge.clusters() + " buds, " + ge.budding() + " budding)", c.add(0, 4.5, 0), gcol, 1.0f);
                 }
             }
             if (Settings.waypoints) {
                 for (BlockPos wp : Waypoints.LIST) {
                     Vec3 c = Vec3.atCenterOf(wp);
-                    box(new AABB(wp), 0xFF00E5FF);
+                    box(new AABB(wp), 0xFF00E5FF, Settings.fillA(), Settings.lineW(), (int)Math.sqrt(pp.distSqr(wp)) + "m");
                     line(c, c.add(0, 40, 0), 0xFF00E5FF, lw * 0.6f);
                     text((int)Math.sqrt(pp.distSqr(wp)) + "m", c.add(0, 1.5, 0), 0xFF00E5FF, 1.0f);
                     if (Settings.tracers) tracer(c, 0xFF00E5FF, tw * 0.7f);
@@ -753,6 +824,14 @@ implements ClientModInitializer {
         }
 
         record StorageEntry(BlockPos pos, int stroke, int fill, String name, boolean light) {
+        }
+
+        // line = a tracer from the crosshair, otherwise only an end marker (used for far players and mobs)
+        record Tgt(Vec3 pos, int color, String label, boolean line) {
+        }
+
+        // a box that the HUD draws as a screen rectangle
+        record Box2(AABB aabb, int color, int fill, int th, String label) {
         }
     }
 
@@ -792,7 +871,7 @@ implements ClientModInitializer {
                 g.text(f, "NOVA CLIENT", 8, y + 1, Settings.accent(), true);
                 for (String[] mod : new String[][]{{"Fullbright", "fullbright"}, {"Player ESP", "esp"}, {"Tracers", "tracers"},
                         {"Block ESP", "storageEsp"}, {"Mob ESP", "mobEsp"}, {"Item ESP", "itemEsp"}, {"Hole ESP", "hole"},
-                        {"Light Finder", "lights"}, {"Sus Chunk", "susChunk"}, {"Geode Finder", "geode"}, {"Freecam", "freecam"}}) {
+                        {"Light Finder", "lights"}, {"Sus Chunk", "susChunk"}, {"Geode Finder", "geode"}, {"Spawner ESP", "spawnerEsp"}, {"Trajectory", "trajectory"}, {"Auto Walk", "autoWalk"}, {"Freecam", "freecam"}}) {
                     if (!Settings.get(mod[1])) continue;
                     y += 11;
                     g.fill(4, y + 3, 6, y + 12, Settings.accent());
@@ -948,6 +1027,9 @@ implements ClientModInitializer {
         // small message that fades out near the bottom of the screen (shown when a keybind flips a module)
         private static String toastText = "";
         private static long toastAt = 0L;
+        private static boolean walking = false, dead = false;
+        private static int lastWeather = -1;
+        private static BlockPos lastPos = BlockPos.ZERO;
 
         record Geode(BlockPos pos, int clusters, int budding) {}
 
@@ -999,6 +1081,32 @@ implements ClientModInitializer {
             zoomKey = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.nova.zoom", InputConstants.Type.KEYBOARD, 6, KeyMapping.Category.MISC));
             ClientTickEvents.END_CLIENT_TICK.register(mc -> {
                 if (mc.player == null) return;
+                if (mc.level != null) {
+                    int wx = mc.level.isThundering() ? 2 : mc.level.isRaining() ? 1 : 0;
+                    if (Settings.get("weatherAlert") && lastWeather >= 0 && wx != lastWeather) {
+                        toast(wx == 2 ? "Thunderstorm started" : wx == 1 ? "Rain started" : "Weather cleared");
+                    }
+                    lastWeather = wx;
+                }
+                if (Settings.get("autoWalk")) {
+                    mc.options.keyUp.setDown(true);
+                    walking = true;
+                } else if (walking) {
+                    mc.options.keyUp.setDown(false);
+                    walking = false;
+                }
+                if (Settings.get("deathWp")) {
+                    if (mc.player.isDeadOrDying()) {
+                        if (!dead) {
+                            dead = true;
+                            Waypoints.add(lastPos);
+                            toast("Death waypoint saved");
+                        }
+                    } else {
+                        dead = false;
+                        lastPos = mc.player.blockPosition();
+                    }
+                }
                 if (Settings.hole && mc.level != null) {
                     if (mc.player.tickCount % 5 == 0) scanHoles(mc);
                 } else if (!HOLES.isEmpty()) {
@@ -1099,6 +1207,167 @@ implements ClientModInitializer {
             }
         }
 
+        // screen position of a world point, measured from the crosshair. Points behind you or off screen are pushed
+        // to the screen edge in the direction you would turn. Returns {x, y, 1 if pushed to the edge}
+        private static double[] projectEx(Minecraft mc, Vec3 point, float pt) {
+            Entity cam = mc.getCameraEntity() != null ? mc.getCameraEntity() : mc.player;
+            Vec3 look = cam.getViewVector(pt);
+            Vec3 rel = point.subtract(cam.getEyePosition(pt));
+            double depth = rel.dot(look);
+            double yaw = Math.toRadians(cam.getViewYRot(pt));
+            Vec3 right = new Vec3(-Math.cos(yaw), 0, -Math.sin(yaw));
+            Vec3 up = right.cross(look);
+            int w = mc.getWindow().getGuiScaledWidth(), h = mc.getWindow().getGuiScaledHeight();
+            double f = h / 2.0 / Math.tan(Math.toRadians(mc.options.fov().get()) / 2);
+            double rx = rel.dot(right), ry = rel.dot(up);
+            double dx, dy;
+            if (depth > 0.1) {
+                dx = rx * f / depth;
+                dy = -ry * f / depth;
+            } else {
+                double len = Math.sqrt(rx * rx + ry * ry);
+                if (len < 1.0e-4) {
+                    rx = 0;
+                    ry = -1;
+                    len = 1;
+                }
+                dx = rx / len * 5000.0;
+                dy = -ry / len * 5000.0;
+            }
+            double mxl = w / 2.0 - 6, myl = h / 2.0 - 6;
+            double t = 1.0;
+            boolean edge = false;
+            if (Math.abs(dx) > mxl || Math.abs(dy) > myl) {
+                t = Math.min(mxl / Math.max(1.0e-6, Math.abs(dx)), myl / Math.max(1.0e-6, Math.abs(dy)));
+                edge = true;
+            }
+            return new double[]{w / 2.0 + dx * t, h / 2.0 + dy * t, edge ? 1.0 : 0.0};
+        }
+
+        private static void thickLine(GuiGraphicsExtractor g, int x0, int y0, int x1, int y1, int color, int th) {
+            double dx = x1 - x0, dy = y1 - y0;
+            double len = Math.sqrt(dx * dx + dy * dy);
+            if (len < 1.0) return;
+            int steps = (int)Math.min(1400, Math.ceil(len / Math.max(1.0, th * 0.8)));
+            int half = th / 2;
+            for (int i = 0; i <= steps; i++) {
+                int px = (int)Math.round(x0 + dx * i / steps);
+                int py = (int)Math.round(y0 + dy * i / steps);
+                g.fill(px - half, py - half, px - half + th, py - half + th, color);
+            }
+        }
+
+        // ESP boxes on the screen: the 8 corners of each box are projected, and the rectangle around them is drawn with a
+        // fill, an outline and a label. It never hides behind walls and never gets smaller than "Min box size".
+        private static void drawBoxes(Minecraft mc, GuiGraphicsExtractor g, float pt) {
+            if (Visuals.BOXES.isEmpty()) return;
+            Entity cam = mc.getCameraEntity() != null ? mc.getCameraEntity() : mc.player;
+            Vec3 look = cam.getViewVector(pt);
+            Vec3 eyePos = cam.getEyePosition(pt);
+            double yaw = Math.toRadians(cam.getViewYRot(pt));
+            Vec3 right = new Vec3(-Math.cos(yaw), 0, -Math.sin(yaw));
+            Vec3 up = right.cross(look);
+            int w = mc.getWindow().getGuiScaledWidth(), h = mc.getWindow().getGuiScaledHeight();
+            double f = h / 2.0 / Math.tan(Math.toRadians(mc.options.fov().get()) / 2);
+            int minSize = Math.max(4, Settings.cyc("boxMin", 8));
+            int labels = 0, shown = 0;
+            for (Visuals.Box2 b : new ArrayList<>(Visuals.BOXES)) {
+                if (shown++ >= 500) break;
+                AABB a = b.aabb();
+                double minX = 1.0e9, minY = 1.0e9, maxX = -1.0e9, maxY = -1.0e9;
+                boolean any = false;
+                for (int i = 0; i < 8; i++) {
+                    double wx = (i & 1) == 0 ? a.minX : a.maxX;
+                    double wy = (i & 2) == 0 ? a.minY : a.maxY;
+                    double wz = (i & 4) == 0 ? a.minZ : a.maxZ;
+                    Vec3 rel = new Vec3(wx - eyePos.x, wy - eyePos.y, wz - eyePos.z);
+                    double depth = rel.dot(look);
+                    if (depth <= 0.1) continue;
+                    double sx = w / 2.0 + rel.dot(right) * f / depth;
+                    double sy = h / 2.0 - rel.dot(up) * f / depth;
+                    minX = Math.min(minX, sx);
+                    maxX = Math.max(maxX, sx);
+                    minY = Math.min(minY, sy);
+                    maxY = Math.max(maxY, sy);
+                    any = true;
+                }
+                if (!any) continue;
+                int x0 = (int)minX, x1 = (int)maxX, y0 = (int)minY, y1 = (int)maxY;
+                if (x1 - x0 < minSize) {
+                    int mid = (x0 + x1) / 2;
+                    x0 = mid - minSize / 2;
+                    x1 = mid + (minSize + 1) / 2;
+                }
+                if (y1 - y0 < minSize) {
+                    int mid = (y0 + y1) / 2;
+                    y0 = mid - minSize / 2;
+                    y1 = mid + (minSize + 1) / 2;
+                }
+                if (x1 < 0 || x0 > w || y1 < 0 || y0 > h) continue;
+                int rgb = b.color() & 0xFFFFFF;
+                int col = 0xFF000000 | rgb;
+                int th = b.th();
+                int fx0 = Math.max(x0, -4), fx1 = Math.min(x1, w + 4), fy0 = Math.max(y0, -4), fy1 = Math.min(y1, h + 4);
+                if (b.fill() > 0) g.fill(fx0, fy0, fx1, fy1, Math.min(170, b.fill()) << 24 | rgb);
+                // black edge first so the outline reads on any background, then the colored outline
+                g.fill(x0 - 1, y0 - 1, x1 + 1, y0 + th + 1, 0xFF000000);
+                g.fill(x0 - 1, y1 - th - 1, x1 + 1, y1 + 1, 0xFF000000);
+                g.fill(x0 - 1, y0 - 1, x0 + th + 1, y1 + 1, 0xFF000000);
+                g.fill(x1 - th - 1, y0 - 1, x1 + 1, y1 + 1, 0xFF000000);
+                g.fill(x0, y0, x1, y0 + th, col);
+                g.fill(x0, y1 - th, x1, y1, col);
+                g.fill(x0, y0, x0 + th, y1, col);
+                g.fill(x1 - th, y0, x1, y1, col);
+                if (b.label() != null && labels++ < 30) {
+                    int lw = mc.font.width(b.label());
+                    int lx = (x0 + x1) / 2 - lw / 2, ly = y0 - 13;
+                    g.fill(lx - 2, ly - 1, lx + lw + 2, ly + 9, 0xB0000000);
+                    g.text(mc.font, b.label(), lx, ly, 0xFFFFFFFF, true);
+                }
+            }
+        }
+
+        // every tracer: a thick line from the crosshair to the target, plus a square and the distance at the end.
+        // This is drawn on the screen, so it never fades or clips with distance.
+        private static void drawTracers(Minecraft mc, GuiGraphicsExtractor g, float pt) {
+            if (Visuals.SCREEN.isEmpty()) return;
+            int w = mc.getWindow().getGuiScaledWidth(), h = mc.getWindow().getGuiScaledHeight();
+            int cx = w / 2, cy = h / 2;
+            int th = Math.max(1, Math.round(Settings.cyc("tracerPx", 3) * Settings.mult()));
+            boolean marks = Settings.get("tracerMark"), labels = Settings.get("tracerLabels");
+            int shown = 0;
+            for (Visuals.Tgt t : new ArrayList<>(Visuals.SCREEN)) {
+                if (shown++ >= 250) break;
+                double[] p = projectEx(mc, t.pos(), pt);
+                int ex = (int)p[0], ey = (int)p[1];
+                boolean edge = p[2] > 0.5;
+                if (!t.line() && edge) continue;
+                int col = 0xFF000000 | t.color() & 0xFFFFFF;
+                if (t.line()) {
+                    double dx = ex - cx, dy = ey - cy;
+                    double len = Math.sqrt(dx * dx + dy * dy);
+                    int sx = cx, sy = cy;
+                    if (len > 16) {
+                        sx = cx + (int)(dx / len * 6);
+                        sy = cy + (int)(dy / len * 6);
+                    }
+                    if (th >= 2) thickLine(g, sx, sy, ex, ey, 0xFF000000, th + 2);
+                    thickLine(g, sx, sy, ex, ey, col, th);
+                }
+                if (marks || !t.line()) {
+                    int half = Math.max(2, th + 1);
+                    g.fill(ex - half - 1, ey - half - 1, ex + half + 1, ey + half + 1, 0xFF000000);
+                    g.fill(ex - half, ey - half, ex + half, ey + half, col);
+                }
+                if (labels && !edge && t.label() != null) {
+                    int lw = mc.font.width(t.label());
+                    int lx = ex - lw / 2, ly = ey - th - 14;
+                    g.fill(lx - 2, ly - 1, lx + lw + 2, ly + 9, 0xAA000000);
+                    g.text(mc.font, t.label(), lx, ly, col, true);
+                }
+            }
+        }
+
         private static void key(GuiGraphicsExtractor g, Minecraft mc, int kx, int ky, int size, String label, boolean down) {
             Radar.round(g, kx, ky, size, size, down ? Settings.accent() : 0xB0101016);
             g.text(mc.font, label, kx + size / 2 - mc.font.width(label) / 2, ky + 4, 0xFFFFFFFF, true);
@@ -1117,6 +1386,8 @@ implements ClientModInitializer {
                 g.fill(cx - 1, cy - 7, cx + 1, cy - 2, ac);
                 g.fill(cx - 1, cy + 2, cx + 1, cy + 7, ac);
             }
+            drawBoxes(mc, g, pt);
+            drawTracers(mc, g, pt);
             if (Settings.get("keys")) {
                 int kx = 8, ky = sh - 76;
                 key(g, mc, kx + 18, ky, 16, "W", mc.options.keyUp.isDown());
@@ -1339,28 +1610,27 @@ implements ClientModInitializer {
     private record Row(String name, String key, Runnable click, List<Row> sub, String desc,
                        String skey, int min, int max, int step, int def, String unit) {}
 
-    private record Hit(int y, int h, int x, int w, Row row) {}
+    private record Cell(int x, int y, int w, int h, Row row, boolean module, String id) {}
 
+    // Category columns with dropdowns: click a module to switch it on or off, right-click (or the arrow) to open its settings.
     private static final class MenuScreen extends Screen {
-        private static final String[] TABS = {"Render", "Entities", "Finder", "HUD", "Utility", "Waypoints", "Themes"};
-        private static int tab = 0;
-        private static String open = "";
-        private static float scroll = 0f, scrollTarget = 0f, indY = -1f;
-        private static long tabAt = 0L;
-        // smooth 0..1 values for hover glow, toggle switches and dropdowns, keyed by row id
+        private static final String[] CATS = {"RENDER", "FINDER", "MISC", "HUD", "CLIENT"};
+        private static final int GAP = 4;
+        private static float scroll = 0f, scrollTarget = 0f;
+        private static final Set<String> OPEN = new LinkedHashSet<>();
+        // smooth 0..1 values for hover glow, switches and dropdowns, keyed by id
         private static final Map<String, Float> ANIM = new HashMap<>();
-        private final List<Hit> hits = new ArrayList<>();
+        private final List<Cell> cells = new ArrayList<>();
         private final long opened = System.currentTimeMillis();
         private long lastNs = System.nanoTime();
         private float fade = 1f, alphaMul = 1f;
-        private int x, y, w, h, top, bottom, contentH;
+        private String query = "";
+        private int pw = 90, startX = 0, maxBottom = 0;
 
         MenuScreen() {
             super(Component.literal("Nova Client"));
             scroll = 0f;
             scrollTarget = 0f;
-            indY = -1f;
-            open = "";
         }
 
         private static Row row(String name, String key, String desc, Row... sub) {
@@ -1369,6 +1639,11 @@ implements ClientModInitializer {
 
         private static Row action(String name, String desc, Runnable run) {
             return new Row(name, null, run, List.of(), desc, null, 0, 0, 0, 0, "");
+        }
+
+        // a module with no switch of its own that only opens a dropdown
+        private static Row group(String name, String desc, Row... sub) {
+            return new Row(name, null, () -> {}, List.of(sub), desc, null, 0, 0, 0, 0, "");
         }
 
         // a bar you click (or scroll over) to set a number
@@ -1385,40 +1660,9 @@ implements ClientModInitializer {
                     () -> Settings.setCyc(key, Math.floorMod(Settings.cyc(key, def) + 1, opts.length)));
         }
 
-        private List<Row> rows() {
-            if (tab == 0) return List.of(
+        private List<Row> modules(int cat) {
+            if (cat == 0) return List.of(
                     row("Fullbright", "fullbright", "See clearly everywhere"),
-                    row("Block ESP", "storageEsp", "Tracers and boxes on blocks you pick",
-                            action("Pick blocks...", "Search blocks and set colors", () -> this.minecraft.gui.setScreen(new PickScreen())),
-                            row("Block tracers", "blockTracers", "Lines to the nearest blocks"),
-                            row("Block boxes", "blockBoxes", "Outline boxes around blocks"),
-                            slider("Max tracers", "tracerMax", 24, 4, 128, 4, "", "How many block lines at once"),
-                            action("Range: " + Settings.range + " chunks", "How far to scan (your server limits this)", () -> {
-                                int[] opts = {4, 8, 12, 16, 24, 32};
-                                int next = opts[0];
-                                for (int o : opts) {
-                                    if (o > Settings.range) { next = o; break; }
-                                }
-                                Settings.range = next;
-                                Settings.save();
-                                Visuals.reset();
-                            }),
-                            action("Preset: Ores", "Pick every ore at once", () -> Picked.addAll("minecraft:coal_ore", "minecraft:iron_ore", "minecraft:copper_ore", "minecraft:gold_ore",
-                                    "minecraft:redstone_ore", "minecraft:lapis_ore", "minecraft:diamond_ore", "minecraft:emerald_ore", "minecraft:deepslate_coal_ore",
-                                    "minecraft:deepslate_iron_ore", "minecraft:deepslate_copper_ore", "minecraft:deepslate_gold_ore", "minecraft:deepslate_redstone_ore",
-                                    "minecraft:deepslate_lapis_ore", "minecraft:deepslate_diamond_ore", "minecraft:deepslate_emerald_ore", "minecraft:ancient_debris",
-                                    "minecraft:nether_gold_ore", "minecraft:nether_quartz_ore")),
-                            action("Preset: Storage", "Chests, barrels, spawners...", () -> Picked.addAll("minecraft:chest", "minecraft:trapped_chest", "minecraft:ender_chest",
-                                    "minecraft:barrel", "minecraft:shulker_box", "minecraft:hopper", "minecraft:spawner")),
-                            action("Clear all picks", "Unpick every block", Picked::clearAll)),
-                    slider("Box width", "boxLW", 5, 1, 12, 1, "", "Outline thickness of block, hole and chunk boxes"),
-                    slider("Box fill", "boxFill", 30, 0, 100, 5, "%", "How solid block and hole boxes look"),
-                    slider("Tracer width", "tracerLW", 3, 1, 12, 1, "", "Thickness of every tracer line"),
-                    action("ESP strength: " + Settings.POWER[Settings.power], "Multiplies every line width", () -> { Settings.power = (Settings.power + 1) % Settings.POWER.length; Settings.save(); }),
-                    action("Toggle all ESP", "Turns every ESP module on or off", () -> Menu.toggle("all", "All ESP")),
-                    action("Toggle all tracers", "Turns every tracer on or off", () -> Menu.toggle("allTracers", "All Tracers")),
-                    row("Screen markers", "markers", "Backup lines drawn on your screen"));
-            if (tab == 1) return List.of(
                     row("Player ESP", "esp", "Box around other players",
                             slider("Fill", "playerFill", 0, 0, 100, 5, "%", "0% = outline only, so skins stay visible"),
                             slider("Line width", "playerLW", 4, 1, 12, 1, "", "Thickness of the box outline"),
@@ -1442,8 +1686,40 @@ implements ClientModInitializer {
                             slider("Range", "itemRange", 48, 16, 128, 16, "m", "How far away items are shown"),
                             pick("Color", "itemColor", 0, COLOR_NAMES, "Default is mint green"),
                             row("Item tracers", "itemTracers", "Lines to dropped items")),
-                    row("Player Alert", "alert", "Warns when someone is near"));
-            if (tab == 2) return List.of(
+                    row("Block ESP", "storageEsp", "Tracers and boxes on blocks you pick",
+                            action("Pick blocks...", "Search blocks and set colors", () -> this.minecraft.gui.setScreen(new PickScreen())),
+                            row("Block tracers", "blockTracers", "Lines to the nearest blocks"),
+                            row("Block boxes", "blockBoxes", "Outline boxes around blocks"),
+                            slider("Max tracers", "tracerMax", 24, 4, 128, 4, "", "How many block lines at once"),
+                            action("Range: " + Settings.range + " chunks", "How far to scan (your server limits this)", () -> {
+                                int[] opts = {4, 8, 12, 16, 24, 32};
+                                int next = opts[0];
+                                for (int o : opts) {
+                                    if (o > Settings.range) { next = o; break; }
+                                }
+                                Settings.range = next;
+                                Settings.save();
+                                Visuals.reset();
+                            }),
+                            action("Preset: Ores", "Pick every ore at once", () -> Picked.addAll("minecraft:coal_ore", "minecraft:iron_ore", "minecraft:copper_ore", "minecraft:gold_ore",
+                                    "minecraft:redstone_ore", "minecraft:lapis_ore", "minecraft:diamond_ore", "minecraft:emerald_ore", "minecraft:deepslate_coal_ore",
+                                    "minecraft:deepslate_iron_ore", "minecraft:deepslate_copper_ore", "minecraft:deepslate_gold_ore", "minecraft:deepslate_redstone_ore",
+                                    "minecraft:deepslate_lapis_ore", "minecraft:deepslate_diamond_ore", "minecraft:deepslate_emerald_ore", "minecraft:ancient_debris",
+                                    "minecraft:nether_gold_ore", "minecraft:nether_quartz_ore")),
+                            action("Preset: Storage", "Chests, barrels, spawners...", () -> Picked.addAll("minecraft:chest", "minecraft:trapped_chest", "minecraft:ender_chest",
+                                    "minecraft:barrel", "minecraft:shulker_box", "minecraft:hopper", "minecraft:spawner")),
+                            action("Clear all picks", "Unpick every block", Picked::clearAll)),
+                    row("Trajectory", "trajectory", "Path of the bow, pearl, snowball or egg you hold"),
+                    row("Chunk Borders", "chunkBorders", "Outline the chunk you are in"),
+                    row("Waypoints", "waypoints", "Boxes and beams at saved spots",
+                            action("Add waypoint here", "Saves your current position", () -> Waypoints.add(this.minecraft.player.blockPosition())),
+                            action("Waypoint on top chunk", "Saves the best Sus Chunk", () -> {
+                                for (SusChunkModule.Result r : SusChunkModule.top(1)) {
+                                    Waypoints.add(new BlockPos(r.chunkX() * 16 + 8, this.minecraft.player.blockPosition().getY(), r.chunkZ() * 16 + 8));
+                                }
+                            }),
+                            action("Clear all (" + Waypoints.LIST.size() + ")", "Deletes every waypoint", Waypoints::clear)));
+            if (cat == 1) return List.of(
                     row("Sus Chunk", "susChunk", "Finds chunks that look like bases",
                             row("Chunk boxes", "chunkBoxes", "Column from bedrock to sky + a box on the base"),
                             row("Chunk titles", "chunkLabels", "Rating and what was found"),
@@ -1461,13 +1737,28 @@ implements ClientModInitializer {
                             row("Geode tracers", "geodeTracers", "Line to each geode"),
                             slider("Fill", "geodeFill", 15, 0, 100, 5, "%", "0% = outline only"),
                             slider("Line width", "geodeLW", 4, 1, 12, 1, "", "Thickness of the box outline")),
-                    row("Light Finder", "lights", "Torches, lanterns, lamps"),
+                    row("Spawner ESP", "spawnerEsp", "Marks mob spawners through walls"),
                     row("Hole ESP", "hole", "Safe 1x1 holes on the floor",
                             row("Show all holes", "holeAll", "Include non-obsidian holes"),
-                            action("Hole range: " + Settings.holeRange, "How far to look", () -> { Settings.holeRange = Settings.holeRange >= 14 ? 6 : Settings.holeRange + 4; Settings.save(); })));
-            if (tab == 3) return List.of(
-                    row("Module list", "hud", "Active modules and coordinates",
-                            row("Radar", "radar", "Mini map of players and chunks")),
+                            action("Hole range: " + Settings.holeRange, "How far to look", () -> { Settings.holeRange = Settings.holeRange >= 14 ? 6 : Settings.holeRange + 4; Settings.save(); })),
+                    row("Light Finder", "lights", "Torches, lanterns, lamps"));
+            if (cat == 2) return List.of(
+                    row("Freecam", "freecam", "Fly the camera, your body stays put",
+                            pick("Speed", "freecamSpeed", 1, Freecam.NAMES, "Hold Sprint to go twice as fast")),
+                    row("Auto Walk", "autoWalk", "Holds forward for you"),
+                    row("Auto Sprint", "sprint", "Always sprint while walking"),
+                    row("Zoom", "zoom", "Hold C to zoom in"),
+                    row("FPS Booster", "fps", "Lower render distance, no shadows"),
+                    row("Weather Notifier", "weatherAlert", "Message when rain or storms start and stop"),
+                    row("Death Waypoint", "deathWp", "Saves a waypoint where you die"),
+                    row("Player Alert", "alert", "Warns when someone is near"),
+                    action("FOV: " + this.minecraft.options.fov().get(), "Click to cycle 70 / 90 / 100 / 110", () -> {
+                        int cur = this.minecraft.options.fov().get();
+                        this.minecraft.options.fov().set(cur < 90 ? 90 : cur < 100 ? 100 : cur < 110 ? 110 : 70);
+                    }));
+            if (cat == 3) return List.of(
+                    row("Module list", "hud", "Active modules and coordinates"),
+                    row("Radar", "radar", "Mini map of players and chunks"),
                     row("Info bar", "info", "FPS, direction, Nether coords"),
                     row("Keystrokes", "keys", "WASD and jump display"),
                     row("Speedometer", "speed", "Your speed in blocks per second"),
@@ -1475,39 +1766,59 @@ implements ClientModInitializer {
                     row("Light level", "lightHud", "Block and sky light where you stand"),
                     row("Session timer", "timer", "How long you have been playing"),
                     row("Crosshair", "crosshair", "Themed crosshair on screen"));
-            if (tab == 4) return List.of(
-                    row("Freecam", "freecam", "Fly the camera, your body stays put",
-                            pick("Speed", "freecamSpeed", 1, Freecam.NAMES, "Hold Sprint to go twice as fast")),
-                    row("Auto Sprint", "sprint", "Always sprint while walking"),
-                    row("Zoom", "zoom", "Hold C to zoom in"),
-                    row("FPS Booster", "fps", "Lower render distance, no shadows"),
-                    row("Chunk Borders", "chunkBorders", "Outline the chunk you are in"),
-                    action("FOV: " + this.minecraft.options.fov().get(), "Click to cycle 70 / 90 / 100 / 110", () -> {
-                        int cur = this.minecraft.options.fov().get();
-                        this.minecraft.options.fov().set(cur < 90 ? 90 : cur < 100 ? 100 : cur < 110 ? 110 : 70);
-                    }),
-                    action("Keybinds", "Every ESP has a key: Options > Controls > Key Binds", () -> Extras.toast("Options > Controls > Key Binds > Nova Client")));
-            if (tab == 5) return List.of(
-                    row("Show waypoints", "waypoints", "Boxes and beams at saved spots"),
-                    action("Add waypoint here", "Saves your current position", () -> Waypoints.add(this.minecraft.player.blockPosition())),
-                    action("Waypoint on top chunk", "Saves the best Sus Chunk", () -> {
-                        for (SusChunkModule.Result r : SusChunkModule.top(1)) {
-                            Waypoints.add(new BlockPos(r.chunkX() * 16 + 8, this.minecraft.player.blockPosition().getY(), r.chunkZ() * 16 + 8));
-                        }
-                    }),
-                    action("Clear all (" + Waypoints.LIST.size() + ")", "Deletes every waypoint", Waypoints::clear));
-            List<Row> themes = new ArrayList<>();
-            for (int i = 0; i < Settings.THEMES.length; i++) {
-                int n = i;
-                themes.add(action((Settings.theme == n ? "> " : "") + Settings.THEMES[n], Settings.theme == n ? "Selected" : "Click to use", () -> { Settings.theme = n; Settings.save(); }));
-            }
-            return themes;
+            return List.of(
+                    action("Theme: " + Settings.THEMES[Settings.theme], "Click to cycle the accent color", () -> { Settings.theme = (Settings.theme + 1) % Settings.THEMES.length; Settings.save(); }),
+                    row("Tracers", "tracerScreen", "Lines from your crosshair to targets",
+                            slider("Line width", "tracerPx", 3, 1, 8, 1, "px", "Thickness of the screen lines"),
+                            row("End markers", "tracerMark", "Square at the end of each line"),
+                            row("Distance labels", "tracerLabels", "Meters at the end of each line"),
+                            row("World lines", "tracerWorld", "Also draw lines in the 3D world")),
+                    row("Screen boxes", "espScreen", "ESP boxes on your screen: through walls, any distance"),
+                    row("World boxes", "espWorld", "Also draw 3D wireframe boxes in the world"),
+                    group("Box Style", "Look of block, hole and chunk boxes",
+                            slider("Min box size", "boxMin", 8, 4, 30, 1, "px", "Smallest a far box can get on screen"),
+                            slider("Box width", "boxLW", 5, 1, 12, 1, "", "Outline thickness"),
+                            slider("Box fill", "boxFill", 30, 0, 100, 5, "%", "How solid the boxes look")),
+                    action("ESP strength: " + Settings.POWER[Settings.power], "Multiplies every line width", () -> { Settings.power = (Settings.power + 1) % Settings.POWER.length; Settings.save(); }),
+                    action("Toggle all ESP", "Turns every ESP module on or off", () -> Menu.toggle("all", "All ESP")),
+                    action("Toggle all tracers", "Turns every tracer on or off", () -> Menu.toggle("allTracers", "All Tracers")),
+                    action("Keybinds", "Options > Controls > Key Binds > Nova Client", () -> Extras.toast("Options > Controls > Key Binds > Nova Client")));
         }
 
-        protected void init() {}
+        private List<Row> search() {
+            List<Row> out = new ArrayList<>();
+            String q = query.toLowerCase().trim();
+            if (q.isEmpty()) return out;
+            for (int cat = 0; cat < CATS.length; cat++) {
+                for (Row r : modules(cat)) {
+                    boolean hit = r.name().toLowerCase().contains(q);
+                    for (Row sub : r.sub()) {
+                        if (sub.name().toLowerCase().contains(q)) hit = true;
+                    }
+                    if (hit && out.size() < 14) out.add(r);
+                }
+            }
+            return out;
+        }
+
+        private void layout() {
+            int n = CATS.length + 1;
+            pw = Math.max(66, Math.min(112, (this.width - 12 - GAP * (n - 1)) / n));
+            startX = (this.width - (pw * n + GAP * (n - 1))) / 2;
+        }
+
+        protected void init() {
+            layout();
+            int sx = startX + CATS.length * (pw + GAP);
+            EditBox box = new EditBox(this.font, sx + 3, 33, pw - 6, 16, Component.literal("Search"));
+            box.setValue(query);
+            box.setResponder(text -> query = text);
+            this.addRenderableWidget(box);
+            this.setInitialFocus(box);
+        }
 
         private static float ease(float p) {
-            float q = 1f - p;
+            float q = 1f - Math.max(0f, Math.min(1f, p));
             return 1f - q * q * q;
         }
 
@@ -1545,139 +1856,128 @@ implements ClientModInitializer {
         @Override
         public void extractRenderState(GuiGraphicsExtractor g, int mx, int my, float delta) {
             super.extractRenderState(g, mx, my, delta);
+            layout();
             long now = System.currentTimeMillis();
             long ns = System.nanoTime();
             float dt = Math.min(0.1f, (ns - lastNs) / 1.0e9f);
             lastNs = ns;
-            fade = ease(Math.min(1f, (now - opened) / 200f));
-            alphaMul = fade;
+            fade = ease((now - opened) / 220f);
             int accent = Settings.accent();
-            w = Math.min(this.width - 16, 520);
-            h = Math.min(this.height - 16, 340);
-            x = (this.width - w) / 2;
-            y = (this.height - h) / 2;
-            Radar.round(g, x - 1, y - 1, w + 2, h + 2, c(accent));
-            Radar.round(g, x, y, w, h, c(0xFF101016));
-            Radar.round(g, x + 4, y + 4, 86, h - 8, c(0xFF181822));
-            txt(g, "NOVA", x + 14, y + 12, accent, true);
-            txt(g, "CLIENT", x + 14, y + 23, 0xFF8888AA, false);
-
-            // sidebar: hover glow, a pill that slides to the selected tab, then the labels
-            for (int i = 0; i < TABS.length; i++) {
-                int ty = y + 40 + i * 24;
-                boolean hv = mx >= x + 8 && mx < x + 86 && my >= ty && my < ty + 20;
-                float hov = anim("t" + i, hv && i != tab ? 1f : 0f, dt);
-                if (hov > 0.02f) Radar.round(g, x + 8, ty, 78, 20, c(mix(0xFF181822, 0xFF2A2A38, hov)));
-            }
-            float target = y + 40 + tab * 24;
-            if (indY < 0f) indY = target;
-            indY += (target - indY) * Math.min(1f, dt * 16f);
-            Radar.round(g, x + 8, (int)indY, 78, 20, c(accent));
-            for (int i = 0; i < TABS.length; i++) {
-                int ty = y + 40 + i * 24;
-                float hov = ANIM.getOrDefault("t" + i, 0f);
-                boolean sel = i == tab;
-                txt(g, TABS[i], x + 18 + (int)(hov * 3), ty + 6, sel ? 0xFFFFFFFF : mix(0xFF9999AA, 0xFFFFFFFF, hov), sel);
-                g.fill(x + 11, ty + 6, x + 13, ty + 14, c(sel ? 0xFFFFFFFF : accent));
-            }
-
-            txt(g, TABS[tab], x + 100, y + 10, accent, true);
-            g.fill(x + 98, y + 24, x + w - 8, y + 25, c(0xFF2A2A38));
-            top = y + 30;
-            bottom = y + h - 18;
-            int cx = x + 98, cw = w - 108;
-            hits.clear();
+            cells.clear();
             scroll += (scrollTarget - scroll) * Math.min(1f, dt * 16f);
             if (Math.abs(scrollTarget - scroll) < 0.4f) scroll = scrollTarget;
-            long elapsed = now - Math.max(opened, tabAt);
-            int ry = top - (int)scroll;
-            int total = 0;
-            int order = 0;
-            List<Row> rs = rows();
-            for (int i = 0; i < rs.size(); i++) {
-                Row r = rs.get(i);
-                String id = tab + ":" + i;
-                total += 28;
-                ry = drawRow(g, r, cx, ry, cw, mx, my, id, order++, elapsed, dt, 1f, 0);
-                if (!r.sub().isEmpty()) {
-                    float oa = anim(id + "o", open.equals(r.name()) ? 1f : 0f, dt);
-                    if (oa > 0.02f) {
-                        for (int j = 0; j < r.sub().size(); j++) {
-                            total += 28;
-                            ry = drawRow(g, r.sub().get(j), cx + 14, ry, cw - 14, mx, my, id + "." + j, order++, elapsed, dt, oa, 16);
-                        }
-                    }
-                }
+            maxBottom = 0;
+            for (int i = 0; i < CATS.length; i++) {
+                int px = startX + i * (pw + GAP);
+                float pe = ease((now - opened - i * 45L) / 260f);
+                alphaMul = fade * pe;
+                int y = 16 - (int)((1f - pe) * 14f) - (int)scroll;
+                y = drawPanel(g, CATS[i], modules(i), "c" + i, px, y, mx, my, dt, accent);
+                maxBottom = Math.max(maxBottom, y + (int)scroll);
+            }
+            // search column: fixed in place, the text box sits in the gap under the header
+            int sx = startX + CATS.length * (pw + GAP);
+            float spe = ease((now - opened - CATS.length * 45L) / 260f);
+            alphaMul = fade * spe;
+            g.fill(sx, 16, sx + pw, 31, c(0xFF181822));
+            g.fill(sx, 31, sx + pw, 33, c(accent));
+            txt(g, "SEARCH", sx + (pw - this.font.width("SEARCH")) / 2, 20, 0xFFFFFFFF, true);
+            List<Row> res = search();
+            int ry = 52;
+            if (query.trim().isEmpty()) {
+                txt(g, "Type to find a module", sx + 3, 54, 0xFF77778A, false);
+            } else if (res.isEmpty()) {
+                txt(g, "No match", sx + 3, 54, 0xFF77778A, false);
+            } else {
+                for (Row r : res) ry = drawModule(g, r, sx, ry, "s", mx, my, dt, accent);
+                g.fill(sx, ry, sx + pw, ry + 1, c(accent));
             }
             alphaMul = fade;
-            contentH = total;
-            int view = bottom - top;
-            float maxScroll = Math.max(0, contentH - view);
+            float maxScroll = Math.max(0, maxBottom - (this.height - 26));
             scrollTarget = Math.max(0f, Math.min(scrollTarget, maxScroll));
             scroll = Math.max(0f, Math.min(scroll, maxScroll));
-            if (contentH > view) {
-                int barH = Math.max(16, view * view / contentH);
-                int barY = top + (int)((view - barH) * scroll / Math.max(1f, maxScroll));
-                g.fill(x + w - 6, top, x + w - 4, bottom, c(0xFF22222E));
-                g.fill(x + w - 6, barY, x + w - 4, barY + barH, c(accent));
-            }
-            txt(g, "Right-click or + for options  |  click a bar to set it  |  scroll", x + 100, y + h - 12, 0xFF666677, false);
+            String hint = "Click a module to switch it  |  right-click for its settings  |  scroll to move  |  Esc closes";
+            txt(g, hint, (this.width - this.font.width(hint)) / 2, this.height - 11, 0xFF777788, true);
         }
 
-        private int drawRow(GuiGraphicsExtractor g, Row r, int rx, int ry, int rw, int mx, int my,
-                            String id, int order, long elapsed, float dt, float sa, int slide) {
-            if (ry < top || ry + 26 > bottom) return ry + 28;
-            float p = ease(Math.max(0f, Math.min(1f, (elapsed - order * 28L) / 220f)));
-            alphaMul = fade * p * sa;
-            int bx = rx + (int)((1f - p) * 26f) + (int)((1f - sa) * slide);
-            int accent = Settings.accent();
-            boolean hover = mx >= rx && mx < rx + rw && my >= ry && my < ry + 26;
-            float hv = anim(id + "h", hover ? 1f : 0f, dt);
+        private int drawPanel(GuiGraphicsExtractor g, String title, List<Row> rs, String pid, int px, int y, int mx, int my, float dt, int accent) {
+            int on = 0;
+            for (Row r : rs) {
+                if (r.key() != null && Settings.get(r.key())) on++;
+            }
+            g.fill(px, y, px + pw, y + 15, c(0xFF181822));
+            g.fill(px, y + 15, px + pw, y + 17, c(accent));
+            txt(g, title, px + (pw - this.font.width(title)) / 2, y + 4, 0xFFFFFFFF, true);
+            if (on > 0) {
+                String cnt = String.valueOf(on);
+                txt(g, cnt, px + pw - this.font.width(cnt) - 4, y + 4, accent, false);
+            }
+            y += 17;
+            for (Row r : rs) y = drawModule(g, r, px, y, pid, mx, my, dt, accent);
+            g.fill(px, y, px + pw, y + 1, c(accent));
+            return y + 1;
+        }
+
+        private int drawModule(GuiGraphicsExtractor g, Row r, int px, int y, String pid, int mx, int my, float dt, int accent) {
+            String ok = pid + ":" + r.name();
+            boolean hover = mx >= px && mx < px + pw && my >= y && my < y + 14;
             boolean on = r.key() != null && Settings.get(r.key());
-            float sw = anim(id + "s", on ? 1f : 0f, dt);
-            int bg = mix(mix(0xFF1C1C27, 0xFF2A2A38, hv), 0xFF000000 | (accent & 0xFFFFFF), 0.14f * sw);
-            Radar.round(g, bx, ry, rw, 26, c(bg));
-            if (sw > 0.02f) {
-                int bar = (int)(14 * sw);
-                g.fill(bx + 1, ry + 13 - bar / 2, bx + 3, ry + 13 + bar / 2, c(accent));
+            float hv = anim(ok + "h", hover ? 1f : 0f, dt);
+            float sw = anim(ok + "s", on ? 1f : 0f, dt);
+            int bg = mix(mix(0xFF12121A, 0xFF222230, hv), 0xFF000000 | (accent & 0xFFFFFF), 0.16f * sw);
+            g.fill(px, y, px + pw, y + 14, c(bg));
+            if (sw > 0.02f) g.fill(px, y + 2, px + 2, y + 12, c(accent));
+            txt(g, r.name(), px + 7 + (int)(hv * 2), y + 3, mix(0xFF9A9AAA, 0xFFFFFFFF, Math.max(sw, hv * 0.7f)), false);
+            boolean open = OPEN.contains(ok);
+            float oa = anim(ok + "o", open ? 1f : 0f, dt);
+            if (!r.sub().isEmpty()) txt(g, oa > 0.5f ? "v" : ">", px + pw - 9, y + 3, 0xFF8888A0, false);
+            cells.add(new Cell(px, y, pw, 14, r, true, ok));
+            y += 14;
+            if (oa > 0.02f) {
+                float keep = alphaMul;
+                alphaMul = keep * oa;
+                for (Row sub : r.sub()) y = drawSetting(g, sub, px, y, ok + "/" + sub.name(), mx, my, dt, accent);
+                alphaMul = keep;
             }
-            txt(g, r.name(), bx + 9, ry + 5, 0xFFEEEEEE, false);
-            if (r.desc() != null) {
-                String d = r.desc();
-                int maxW = rw - (r.skey() != null ? 160 : 74);
-                while (d.length() > 3 && this.font.width(d) > maxW) d = d.substring(0, d.length() - 1);
-                txt(g, d, bx + 9, ry + 16, 0xFF77778A, false);
-            }
-            if (r.skey() != null) {
-                int v = Settings.cyc(r.skey(), r.def());
-                int tx = bx + rw - 104;
-                float frac = Math.max(0f, Math.min(1f, (v - r.min()) / (float)(r.max() - r.min())));
-                int fillW = (int)(92 * frac);
-                g.fill(tx, ry + 12, tx + 92, ry + 15, c(0xFF3A3A46));
-                g.fill(tx, ry + 12, tx + fillW, ry + 15, c(accent));
-                Radar.round(g, tx + fillW - 3, ry + 9, 6, 9, c(0xFFFFFFFF));
-                String vs = v + r.unit();
-                txt(g, vs, tx - 8 - this.font.width(vs), ry + 9, 0xFFFFFFFF, false);
-            } else {
-                if (!r.sub().isEmpty()) {
-                    float oa = ANIM.getOrDefault(id + "o", 0f);
-                    txt(g, oa > 0.5f ? "-" : "+", bx + rw - 48, ry + 9, 0xFF9999AA, false);
-                } else if (r.key() == null) {
-                    txt(g, ">", bx + rw - 14 + (int)(hv * 3), ry + 9, accent, false);
-                }
-                if (r.key() != null) {
-                    Radar.round(g, bx + rw - 34, ry + 7, 26, 12, c(mix(0xFF3A3A46, 0xFF000000 | (accent & 0xFFFFFF), sw)));
-                    Radar.round(g, bx + rw - 33 + (int)(14 * sw), ry + 8, 10, 10, c(0xFFFFFFFF));
-                }
-            }
-            alphaMul = fade;
-            hits.add(new Hit(ry, 26, rx, rw, r));
-            return ry + 28;
+            return y;
         }
 
-        private static void setSlider(Row r, Hit hh, double mx) {
-            int tx = hh.x() + hh.w() - 104;
-            double frac = Math.max(0.0, Math.min(1.0, (mx - tx) / 92.0));
+        private int drawSetting(GuiGraphicsExtractor g, Row s, int px, int y, String id, int mx, int my, float dt, int accent) {
+            if (s.skey() != null) {
+                g.fill(px, y, px + pw, y + 22, c(0xFF0C0C12));
+                int v = Settings.cyc(s.skey(), s.def());
+                String vs = v + s.unit();
+                txt(g, s.name(), px + 7, y + 2, 0xFFCCCCD8, false);
+                txt(g, vs, px + pw - 5 - this.font.width(vs), y + 2, 0xFFFFFFFF, false);
+                int bx = px + 7, bw = pw - 14;
+                float frac = Math.max(0f, Math.min(1f, (v - s.min()) / (float)(s.max() - s.min())));
+                int fw = (int)(bw * frac);
+                g.fill(bx, y + 14, bx + bw, y + 18, c(0xFF2A2A38));
+                g.fill(bx, y + 14, bx + fw, y + 18, c(accent));
+                g.fill(bx + fw - 1, y + 12, bx + fw + 1, y + 20, c(0xFFFFFFFF));
+                cells.add(new Cell(px, y, pw, 22, s, false, id));
+                return y + 22;
+            }
+            boolean hover = mx >= px && mx < px + pw && my >= y && my < y + 14;
+            float hv = anim(id + "h", hover ? 1f : 0f, dt);
+            g.fill(px, y, px + pw, y + 14, c(mix(0xFF0C0C12, 0xFF1A1A24, hv)));
+            txt(g, s.name(), px + 7, y + 3, mix(0xFFAAAABC, 0xFFFFFFFF, hv), false);
+            if (s.key() != null) {
+                boolean on = Settings.get(s.key());
+                float sw = anim(id + "s", on ? 1f : 0f, dt);
+                Radar.round(g, px + pw - 24, y + 3, 18, 9, c(mix(0xFF3A3A46, 0xFF000000 | (accent & 0xFFFFFF), sw)));
+                int kx = px + pw - 22 + (int)(9 * sw);
+                g.fill(kx, y + 5, kx + 5, y + 10, c(0xFFFFFFFF));
+            } else {
+                txt(g, ">", px + pw - 10, y + 3, accent, false);
+            }
+            cells.add(new Cell(px, y, pw, 14, s, false, id));
+            return y + 14;
+        }
+
+        private static void setSlider(Row r, Cell cell, double mx) {
+            int bx = cell.x() + 7, bw = cell.w() - 14;
+            double frac = Math.max(0.0, Math.min(1.0, (mx - bx) / (double)bw));
             int steps = Math.max(1, (r.max() - r.min()) / r.step());
             int v = r.min() + (int)Math.round(frac * steps) * r.step();
             Settings.setCyc(r.skey(), Math.max(r.min(), Math.min(r.max(), v)));
@@ -1686,30 +1986,19 @@ implements ClientModInitializer {
         @Override
         public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
             double mx = event.x(), my = event.y();
-            for (int i = 0; i < TABS.length; i++) {
-                int ty = y + 40 + i * 24;
-                if (mx >= x + 8 && mx < x + 86 && my >= ty && my < ty + 20) {
-                    if (i != tab) {
-                        tab = i;
-                        open = "";
-                        scroll = 0f;
-                        scrollTarget = 0f;
-                        tabAt = System.currentTimeMillis();
+            for (Cell cell : List.copyOf(cells)) {
+                if (mx < cell.x() || mx >= cell.x() + cell.w() || my < cell.y() || my >= cell.y() + cell.h()) continue;
+                Row r = cell.row();
+                if (cell.module()) {
+                    boolean arrow = !r.sub().isEmpty() && mx >= cell.x() + cell.w() - 16;
+                    // right click, the arrow, or a module with no switch opens its settings
+                    if (!r.sub().isEmpty() && (event.button() == 1 || arrow || r.key() == null)) {
+                        if (!OPEN.remove(cell.id())) OPEN.add(cell.id());
+                    } else {
+                        r.click().run();
                     }
-                    return true;
-                }
-            }
-            for (Hit hh : List.copyOf(hits)) {
-                if (mx < hh.x() || mx > hh.x() + hh.w() || my < hh.y() || my >= hh.y() + hh.h()) continue;
-                Row r = hh.row();
-                if (r.skey() != null) {
-                    if (mx >= hh.x() + hh.w() - 112) setSlider(r, hh, mx);
-                    return true;
-                }
-                boolean plus = mx >= hh.x() + hh.w() - 60 && mx < hh.x() + hh.w() - 38;
-                // right click, the +/- sign, or a row with no switch opens its dropdown
-                if (!r.sub().isEmpty() && (event.button() == 1 || r.key() == null || plus)) {
-                    open = open.equals(r.name()) ? "" : r.name();
+                } else if (r.skey() != null) {
+                    setSlider(r, cell, mx);
                 } else {
                     r.click().run();
                 }
@@ -1720,17 +2009,17 @@ implements ClientModInitializer {
 
         @Override
         public boolean mouseScrolled(double mx, double my, double sx, double sy) {
-            // scrolling over a bar nudges its value, anywhere else scrolls the list
-            for (Hit hh : List.copyOf(hits)) {
-                Row r = hh.row();
+            // scrolling over a bar nudges its value, anywhere else scrolls the columns
+            for (Cell cell : List.copyOf(cells)) {
+                Row r = cell.row();
                 if (r.skey() == null) continue;
-                if (mx < hh.x() || mx > hh.x() + hh.w() || my < hh.y() || my >= hh.y() + hh.h()) continue;
+                if (mx < cell.x() || mx >= cell.x() + cell.w() || my < cell.y() || my >= cell.y() + cell.h()) continue;
                 int cur = Settings.cyc(r.skey(), r.def());
                 int next = cur + (sy > 0 ? r.step() : -r.step());
                 Settings.setCyc(r.skey(), Math.max(r.min(), Math.min(r.max(), next)));
                 return true;
             }
-            scrollTarget = Math.max(0f, scrollTarget - (float)Math.signum(sy) * 42f);
+            scrollTarget = Math.max(0f, scrollTarget - (float)Math.signum(sy) * 36f);
             return true;
         }
 
@@ -1997,7 +2286,7 @@ implements ClientModInitializer {
         }
 
         static void load() {
-            for (String k : new String[]{"susChunk", "chunkBoxes", "chunkLabels", "waypoints", "radar", "names", "hud", "blockTracers", "geodeTracers", "glow", "nameDist", "nameHp"}) {
+            for (String k : new String[]{"susChunk", "chunkBoxes", "chunkLabels", "waypoints", "radar", "names", "hud", "blockTracers", "geodeTracers", "espScreen", "blockBoxes", "tracerScreen", "tracerMark", "tracerLabels", "glow", "nameDist", "nameHp"}) {
                 P.setProperty(k, "true");
             }
             try {
