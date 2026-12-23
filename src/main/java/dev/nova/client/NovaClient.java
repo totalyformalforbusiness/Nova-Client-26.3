@@ -153,7 +153,7 @@ implements ClientModInitializer {
         // Change them in Options > Controls > Key Binds
         private static final int[] DEFAULTS = {321, 322, 323, 324, 325, 326, 327, 328, 330, 329, 334, 320, 268, 269, 266, 267, 260, 261, 331, 335};
         private static final KeyMapping[] KEYS = new KeyMapping[BINDS.length];
-        static final String[] ALL = {"esp", "tracers", "storageEsp", "mobEsp", "itemEsp", "hole", "lights", "geode", "susChunk"};
+        static final String[] ALL = {"esp", "storageEsp", "mobEsp", "itemEsp", "hole", "lights", "geode", "susChunk"};
         // every tracer in Nova; "All Tracers" flips them together
         static final String[] TRACERS = {"tracers", "blockTracers", "mobTracers", "itemTracers", "chunkTracer", "geodeTracers", "waypointTracers"};
 
@@ -670,7 +670,7 @@ implements ClientModInitializer {
                     } else {
                         if (picks >= 600) continue;
                         Vec3 c = Vec3.atCenterOf(e.pos());
-                        if (Settings.blockBoxes) box(new AABB(e.pos()).inflate(0.03), e.stroke(), Settings.fillA(), Settings.lineW(), picks < 12 ? e.name() + " " + (int)Math.sqrt(e.pos().distSqr(pp)) + "m" : null);
+                        box(new AABB(e.pos()).inflate(0.03), e.stroke(), Settings.fillA(), Settings.lineW(), picks < 12 ? e.name() + " " + (int)Math.sqrt(e.pos().distSqr(pp)) + "m" : null);
                         if (Settings.blockTracers && picks < Settings.cyc("tracerMax", 24)) tracer(c, e.stroke(), tw);
                         if (picks < 3) {
                             text(e.name() + " " + (int)Math.sqrt(e.pos().distSqr(pp)) + "m", c.add(0, 1.1, 0), 0xFFFFFFFF, 0.8f);
@@ -1703,6 +1703,11 @@ implements ClientModInitializer {
             return new Row(name, null, () -> {}, List.of(sub), desc, null, 0, 0, 0, 0, "");
         }
 
+        // a switch whose state is worked out from other settings, with its own click action
+        private static Row master(String name, String key, String desc, Runnable run) {
+            return new Row(name, key, run, List.of(), desc, null, 0, 0, 0, 0, "");
+        }
+
         // a bar you click (or scroll over) to set a number
         private static Row slider(String name, String skey, int def, int min, int max, int step, String unit, String desc) {
             return new Row(name, null, () -> {}, List.of(), desc, skey, min, max, step, def, unit);
@@ -1737,24 +1742,18 @@ implements ClientModInitializer {
                             pick("Name size", "nameSize", 1, NAME_SIZE, "How big the tag text is"),
                             row("Show distance", "nameDist", "Distance in the tag"),
                             row("Show health", "nameHp", "Health in the tag")),
-                    row("Player Tracers", "tracers", "Lines to other players"),
                     row("Mob ESP", "mobEsp", "Boxes on hostile mobs",
                             slider("Fill", "mobFill", 0, 0, 100, 5, "%", "0% = outline only"),
                             slider("Line width", "mobLW", 4, 1, 12, 1, "", "Thickness of the box outline"),
                             slider("Range", "mobRange", 64, 16, 128, 16, "m", "How far away mobs are shown"),
-                            pick("Color", "mobColor", 0, COLOR_NAMES, "Default is red"),
-                            row("Mob tracers", "mobTracers", "Lines to hostile mobs")),
+                            pick("Color", "mobColor", 0, COLOR_NAMES, "Default is red")),
                     row("Item ESP", "itemEsp", "Boxes on dropped items",
                             slider("Fill", "itemFill", 0, 0, 100, 5, "%", "0% = outline only"),
                             slider("Line width", "itemLW", 3, 1, 12, 1, "", "Thickness of the box outline"),
                             slider("Range", "itemRange", 48, 16, 128, 16, "m", "How far away items are shown"),
-                            pick("Color", "itemColor", 0, COLOR_NAMES, "Default is mint green"),
-                            row("Item tracers", "itemTracers", "Lines to dropped items")),
+                            pick("Color", "itemColor", 0, COLOR_NAMES, "Default is mint green")),
                     row("Block ESP", "storageEsp", "Tracers and boxes on blocks you pick",
                             action("Pick blocks...", "Search blocks and set colors", () -> this.minecraft.gui.setScreen(new PickScreen())),
-                            row("Block tracers", "blockTracers", "Lines to the nearest blocks"),
-                            row("Block boxes", "blockBoxes", "Outline boxes around blocks"),
-                            slider("Max tracers", "tracerMax", 24, 4, 128, 4, "", "How many block lines at once"),
                             action("Range: " + Settings.range + " chunks", "How far to scan (your server limits this)", () -> {
                                 int[] opts = {4, 8, 12, 16, 24, 32};
                                 int next = opts[0];
@@ -1787,7 +1786,6 @@ implements ClientModInitializer {
                     row("Sus Chunk", "susChunk", "Finds chunks that look like bases",
                             row("Chunk boxes", "chunkBoxes", "Column from bedrock to sky + a box on the base"),
                             row("Chunk titles", "chunkLabels", "Rating and what was found"),
-                            row("Chunk tracer", "chunkTracer", "Line to the best chunk"),
                             row("Chunk beam", "chunkBeam", "Tall beam through the chunk"),
                             row("Sus list", "susList", "Top 5 chunks with coords on screen"),
                             slider("Top chunks", "susTop", 4, 1, 10, 1, "", "How many chunks get a box"),
@@ -1797,8 +1795,7 @@ implements ClientModInitializer {
                                 Settings.susRange = Settings.susRange == 8 ? 12 : Settings.susRange == 12 ? 16 : Settings.susRange == 16 ? 24 : Settings.susRange == 24 ? 32 : 8;
                                 Settings.save();
                             })),
-                    row("Geode Finder", "geode", "Box, tracer and label on amethyst geodes",
-                            row("Geode tracers", "geodeTracers", "Line to each geode"),
+                    row("Geode Finder", "geode", "Box and label on amethyst geodes",
                             slider("Fill", "geodeFill", 0, 0, 100, 5, "%", "0% = outline only"),
                             slider("Line width", "geodeLW", 4, 1, 12, 1, "", "Thickness of the box outline")),
                     row("Spawner ESP", "spawnerEsp", "Marks mob spawners through walls"),
@@ -1831,6 +1828,8 @@ implements ClientModInitializer {
                     row("Session timer", "timer", "How long you have been playing"),
                     row("Crosshair", "crosshair", "Themed crosshair on screen"));
             if (cat == 4) return List.of(
+                    master("All ESP", "allEsp", "Master switch for every ESP module", () -> Menu.toggle("all", "All ESP")),
+                    action("Refresh all (like F3+A)", "Throws away every scan and searches again", () -> Menu.refreshAll()),
                     row("All tracers", "tracerScreen", "Master switch: nothing is drawn when this is off"),
                     action("Flip every tracer", "Turns every tracer below on or off together", () -> Menu.toggle("allTracers", "All Tracers")),
                     row("Players", "tracers", "Lines to other players"),
@@ -1861,8 +1860,6 @@ implements ClientModInitializer {
                             slider("Min box size", "boxMin", 8, 4, 30, 1, "px", "Smallest a far box can get on screen"),
                             slider("3D box width", "boxLW", 5, 1, 12, 1, "", "Only used by World boxes")),
                     action("ESP strength: " + Settings.POWER[Settings.power], "Multiplies 3D line widths", () -> { Settings.power = (Settings.power + 1) % Settings.POWER.length; Settings.save(); }),
-                    action("Toggle all ESP", "Turns every ESP module on or off", () -> Menu.toggle("all", "All ESP")),
-                    action("Refresh all ESP", "Rescan everything from scratch", () -> Menu.refreshAll()),
                     action("Keybinds", "Options > Controls > Key Binds > Nova Client", () -> Extras.toast("Options > Controls > Key Binds > Nova Client")));
         }
 
@@ -2335,6 +2332,13 @@ implements ClientModInitializer {
         }
 
         static boolean get(String key) {
+            // "allEsp" is not stored: it reads as on when any ESP module is on
+            if (key.equals("allEsp")) {
+                for (String k : Menu.ALL) {
+                    if (Boolean.parseBoolean(P.getProperty(k))) return true;
+                }
+                return false;
+            }
             return Boolean.parseBoolean(P.getProperty(key));
         }
 
