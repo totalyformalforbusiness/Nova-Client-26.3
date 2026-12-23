@@ -147,14 +147,15 @@ implements ClientModInitializer {
                 {"itemEsp", "Item ESP"}, {"hole", "Hole ESP"}, {"susChunk", "Sus Chunk"}, {"lights", "Light Finder"},
                 {"geode", "Geode Finder"}, {"freecam", "Freecam"}, {"fullbright", "Fullbright"}, {"all", "All ESP"},
                 {"blockTracers", "Block Tracers"}, {"mobTracers", "Mob Tracers"}, {"itemTracers", "Item Tracers"},
-                {"chunkTracer", "Chunk Tracer"}, {"geodeTracers", "Geode Tracers"}, {"allTracers", "All Tracers"}};
+                {"chunkTracer", "Chunk Tracer"}, {"geodeTracers", "Geode Tracers"}, {"allTracers", "All Tracers"},
+                {"waypointTracers", "Waypoint Tracers"}, {"refresh", "Refresh All ESP"}};
         // default keys: numpad 1-9 and 0, plus numpad . and +. Every key needs a real code (never -1, that crashes the key check).
         // Change them in Options > Controls > Key Binds
-        private static final int[] DEFAULTS = {321, 322, 323, 324, 325, 326, 327, 328, 330, 329, 334, 320, 268, 269, 266, 267, 260, 261};
+        private static final int[] DEFAULTS = {321, 322, 323, 324, 325, 326, 327, 328, 330, 329, 334, 320, 268, 269, 266, 267, 260, 261, 331, 335};
         private static final KeyMapping[] KEYS = new KeyMapping[BINDS.length];
         static final String[] ALL = {"esp", "tracers", "storageEsp", "mobEsp", "itemEsp", "hole", "lights", "geode", "susChunk"};
         // every tracer in Nova; "All Tracers" flips them together
-        static final String[] TRACERS = {"tracers", "blockTracers", "mobTracers", "itemTracers", "chunkTracer", "geodeTracers"};
+        static final String[] TRACERS = {"tracers", "blockTracers", "mobTracers", "itemTracers", "chunkTracer", "geodeTracers", "waypointTracers"};
 
         private Menu() {
         }
@@ -179,8 +180,19 @@ implements ClientModInitializer {
             });
         }
 
+        // throws away every scan result so everything is searched again from scratch
+        static void refreshAll() {
+            Visuals.reset();
+            SusChunkModule.refresh();
+            Extras.GEODES.clear();
+            Extras.HOLES = new ArrayList<>();
+            Extras.toast("Refreshed all ESP");
+        }
+
         static void toggle(String key, String label) {
-            if (key.equals("allTracers")) {
+            if (key.equals("refresh")) {
+                refreshAll();
+            } else if (key.equals("allTracers")) {
                 boolean any = false;
                 for (String k : TRACERS) any |= Settings.get(k);
                 Settings.setMany(TRACERS, !any);
@@ -422,6 +434,15 @@ implements ClientModInitializer {
             return s >= 28.0 ? "VERY LIKELY BASE" : s >= 20.0 ? "LIKELY BASE" : s >= 12.0 ? "SUSPICIOUS" : s >= 6.0 ? "MILD" : "SOME ACTIVITY";
         }
 
+        public static void refresh() {
+            RAW.clear();
+            RESULTS.clear();
+            ALERTED.clear();
+            DONE_SUS.clear();
+            DONE_GEO.clear();
+            cursor = 0;
+        }
+
         public static int count() {
             return RESULTS.size();
         }
@@ -569,7 +590,7 @@ implements ClientModInitializer {
             // when some corners are behind you, so these are drawn only as steady 3D outlines, with no fill and no pulsing.
             boolean big = Math.max(Math.max(box.maxX - box.minX, box.maxY - box.minY), box.maxZ - box.minZ) > 3.0;
             if (!big && Settings.get("espScreen") && BOXES.size() < 700) {
-                BOXES.add(new Box2(box, color, fill, Math.max(2, Math.round(width * 0.6f)), label));
+                BOXES.add(new Box2(box, color, fill, Math.max(1, Settings.cyc("boxPx", 1)), label));
             }
             if (!Settings.get("espWorld") && !big) return;
             int rgb = color & 0xFFFFFF;
@@ -596,6 +617,8 @@ implements ClientModInitializer {
         // tracers are drawn on the screen (always from the crosshair, any distance, any thickness).
         // The old 3D line can still be switched on with "World lines".
         private static void tracer(Vec3 to, int color, float width) {
+            int maxRange = Settings.cyc("tracerRange", 0);
+            if (maxRange > 0 && to.distanceTo(eye) > maxRange) return;
             if (Settings.get("tracerWorld")) line(origin(to), to, color, width);
             if (Settings.get("tracerScreen") && SCREEN.size() < 300) SCREEN.add(new Tgt(to, color, (int)to.distanceTo(eye) + "m", true));
         }
@@ -672,7 +695,7 @@ implements ClientModInitializer {
                         // thin column from bedrock to the sky, visible from anywhere
                         Gizmos.cuboid(new AABB(x, worldMin, z, x + 16, worldMax, z + 16), GizmoStyle.stroke(0xFF000000 | color & 0xFFFFFF, lw * 0.5f)).setAlwaysOnTop();
                         // thick box around the hotspot itself
-                        box(new AABB(x, y0, z, x + 16, y1, z + 16), color, Settings.fillOf("chunk", 12), lw * 1.2f, SusChunkModule.title(r.score()));
+                        box(new AABB(x, y0, z, x + 16, y1, z + 16), color, Settings.fillOf("chunk", 0), lw * 1.2f, SusChunkModule.title(r.score()));
                         if (Settings.get("chunkBeam")) line(new Vec3(x + 8, worldMin, z + 8), new Vec3(x + 8, worldMax, z + 8), color, lw * 0.6f);
                     }
                     if (Settings.get("chunkTracer") && rank == 0) tracer(new Vec3(x + 8, mid, z + 8), color, tw);
@@ -730,7 +753,7 @@ implements ClientModInitializer {
             if (Settings.get("mobEsp")) {
                 double mr = Settings.rangeOf("mob", 64);
                 int mcol = Settings.colorOf("mob", 0xFFFF4D4D);
-                int mfill = Settings.fillOf("mob", 20);
+                int mfill = Settings.fillOf("mob", 0);
                 float mlw = Settings.widthOf("mob");
                 List<Monster> mobs = new ArrayList<>(mc.level.getEntitiesOfClass(Monster.class,
                         new AABB(eye.x - mr, eye.y - mr, eye.z - mr, eye.x + mr, eye.y + mr, eye.z + mr)));
@@ -748,7 +771,7 @@ implements ClientModInitializer {
             if (Settings.get("itemEsp")) {
                 double ir = Settings.rangeOf("item", 48);
                 int icol = Settings.colorOf("item", 0xFF66FFB2);
-                int ifill = Settings.fillOf("item", 25);
+                int ifill = Settings.fillOf("item", 0);
                 float ilw = Settings.widthOf("item");
                 List<ItemEntity> items = new ArrayList<>(mc.level.getEntitiesOfClass(ItemEntity.class,
                         new AABB(eye.x - ir, eye.y - ir, eye.z - ir, eye.x + ir, eye.y + ir, eye.z + ir)));
@@ -805,7 +828,7 @@ implements ClientModInitializer {
                 for (Extras.Geode ge : geodes) {
                     if (n++ >= 8) break;
                     Vec3 c = Vec3.atCenterOf(ge.pos());
-                    box(new AABB(c.x - 3.5, c.y - 3.5, c.z - 3.5, c.x + 3.5, c.y + 3.5, c.z + 3.5), gcol, Settings.fillOf("geode", 15), Settings.widthOf("geode"),
+                    box(new AABB(c.x - 3.5, c.y - 3.5, c.z - 3.5, c.x + 3.5, c.y + 3.5, c.z + 3.5), gcol, Settings.fillOf("geode", 0), Settings.widthOf("geode"),
                             "GEODE " + (int)c.distanceTo(eye) + "m");
                     if (Settings.get("geodeTracers")) tracer(c, gcol, tw);
                     pin(c, gcol, "GEODE " + (int)c.distanceTo(eye) + "m");
@@ -818,7 +841,7 @@ implements ClientModInitializer {
                     box(new AABB(wp), 0xFF00E5FF, Settings.fillA(), Settings.lineW(), (int)Math.sqrt(pp.distSqr(wp)) + "m");
                     line(c, c.add(0, 40, 0), 0xFF00E5FF, lw * 0.6f);
                     text((int)Math.sqrt(pp.distSqr(wp)) + "m", c.add(0, 1.5, 0), 0xFF00E5FF, 1.0f);
-                    if (Settings.tracers) tracer(c, 0xFF00E5FF, tw * 0.7f);
+                    if (Settings.get("waypointTracers")) tracer(c, 0xFF00E5FF, tw * 0.7f);
                 }
             }
         }
@@ -1270,6 +1293,7 @@ implements ClientModInitializer {
             int w = mc.getWindow().getGuiScaledWidth(), h = mc.getWindow().getGuiScaledHeight();
             double f = h / 2.0 / Math.tan(Math.toRadians(mc.options.fov().get()) / 2);
             int minSize = Math.max(4, Settings.cyc("boxMin", 8));
+            int ba = Math.max(20, Math.min(100, Settings.cyc("boxAlpha", 75))) * 255 / 100;
             int labels = 0, shown = 0;
             for (Visuals.Box2 b : new ArrayList<>(Visuals.BOXES)) {
                 if (shown++ >= 500) break;
@@ -1305,19 +1329,15 @@ implements ClientModInitializer {
                 }
                 if (x1 < 0 || x0 > w || y1 < 0 || y0 > h) continue;
                 int rgb = b.color() & 0xFFFFFF;
-                int col = 0xFF000000 | rgb;
+                int col = ba << 24 | rgb;
                 int th = b.th();
                 int fx0 = Math.max(x0, -4), fx1 = Math.min(x1, w + 4), fy0 = Math.max(y0, -4), fy1 = Math.min(y1, h + 4);
                 if (b.fill() > 0) g.fill(fx0, fy0, fx1, fy1, Math.min(170, b.fill()) << 24 | rgb);
-                // black edge first so the outline reads on any background, then the colored outline
-                g.fill(x0 - 1, y0 - 1, x1 + 1, y0 + th + 1, 0xFF000000);
-                g.fill(x0 - 1, y1 - th - 1, x1 + 1, y1 + 1, 0xFF000000);
-                g.fill(x0 - 1, y0 - 1, x0 + th + 1, y1 + 1, 0xFF000000);
-                g.fill(x1 - th - 1, y0 - 1, x1 + 1, y1 + 1, 0xFF000000);
+                // a thin see-through outline; the four edges do not overlap, so the corners are not brighter
                 g.fill(x0, y0, x1, y0 + th, col);
                 g.fill(x0, y1 - th, x1, y1, col);
-                g.fill(x0, y0, x0 + th, y1, col);
-                g.fill(x1 - th, y0, x1, y1, col);
+                g.fill(x0, y0 + th, x0 + th, y1 - th, col);
+                g.fill(x1 - th, y0 + th, x1, y1 - th, col);
                 if (b.label() != null && labels++ < 30) {
                     int lw = mc.font.width(b.label());
                     int lx = (x0 + x1) / 2 - lw / 2, ly = y0 - 13;
@@ -1327,13 +1347,50 @@ implements ClientModInitializer {
             }
         }
 
-        // every tracer: a thick line from the crosshair to the target, plus a square and the distance at the end.
-        // This is drawn on the screen, so it never fades or clips with distance.
+        private static void thinRun(GuiGraphicsExtractor g, boolean xMajor, int s0, int s1, int b, int th, int color) {
+            int lo = Math.min(s0, s1), hi = Math.max(s0, s1) + 1;
+            int half = th / 2;
+            if (xMajor) g.fill(lo, b - half, hi, b - half + th, color);
+            else g.fill(b - half, lo, b - half + th, hi, color);
+        }
+
+        // a straight line, one pixel wide by default. It is drawn as a few long runs, so it stays cheap at any length.
+        private static void thinLine(GuiGraphicsExtractor g, int x0, int y0, int x1, int y1, int color, int th) {
+            int dx = x1 - x0, dy = y1 - y0;
+            int n = Math.min(6000, Math.max(Math.abs(dx), Math.abs(dy)));
+            if (n == 0) return;
+            boolean xMajor = Math.abs(dx) >= Math.abs(dy);
+            int prevA = 0, runStart = 0, runB = 0;
+            for (int i = 0; i <= n; i++) {
+                double t = i / (double)n;
+                int a = (int)Math.round((xMajor ? x0 : y0) + (xMajor ? dx : dy) * t);
+                int b = (int)Math.round((xMajor ? y0 : x0) + (xMajor ? dy : dx) * t);
+                if (i == 0) {
+                    runStart = a;
+                    runB = b;
+                    prevA = a;
+                    continue;
+                }
+                if (b != runB) {
+                    thinRun(g, xMajor, runStart, prevA, runB, th, color);
+                    runStart = a;
+                    runB = b;
+                }
+                prevA = a;
+            }
+            thinRun(g, xMajor, runStart, prevA, runB, th, color);
+        }
+
+        // every tracer: a thin straight line from one shared start point to the target, drawn on the screen.
+        // All of its look settings (thickness, opacity, color, start point, range) live in the TRACERS column of the menu.
         private static void drawTracers(Minecraft mc, GuiGraphicsExtractor g, float pt) {
             if (Visuals.SCREEN.isEmpty()) return;
             int w = mc.getWindow().getGuiScaledWidth(), h = mc.getWindow().getGuiScaledHeight();
-            int cx = w / 2, cy = h / 2;
-            int th = Math.max(1, Math.round(Settings.cyc("tracerPx", 3) * Settings.mult()));
+            int th = Math.max(1, Settings.cyc("tracerPx", 1));
+            int alpha = Math.max(10, Math.min(100, Settings.cyc("tracerAlpha", 80))) * 255 / 100;
+            int colorMode = Settings.cyc("tracerColor", 0);
+            int originMode = Settings.cyc("tracerOrigin", 0);
+            int ox = w / 2, oy = originMode == 1 ? h - 2 : h / 2;
             boolean marks = Settings.get("tracerMark"), labels = Settings.get("tracerLabels");
             int shown = 0;
             for (Visuals.Tgt t : new ArrayList<>(Visuals.SCREEN)) {
@@ -1342,28 +1399,28 @@ implements ClientModInitializer {
                 int ex = (int)p[0], ey = (int)p[1];
                 boolean edge = p[2] > 0.5;
                 if (!t.line() && edge) continue;
-                int col = 0xFF000000 | t.color() & 0xFFFFFF;
+                int rgb = colorMode == 1 ? Settings.accent() & 0xFFFFFF : colorMode == 2 ? 0xFFFFFF : t.color() & 0xFFFFFF;
+                int col = alpha << 24 | rgb;
                 if (t.line()) {
-                    double dx = ex - cx, dy = ey - cy;
+                    double dx = ex - ox, dy = ey - oy;
                     double len = Math.sqrt(dx * dx + dy * dy);
-                    int sx = cx, sy = cy;
-                    if (len > 16) {
-                        sx = cx + (int)(dx / len * 6);
-                        sy = cy + (int)(dy / len * 6);
+                    int sx = ox, sy = oy;
+                    // from the crosshair, start a few pixels out so the crosshair itself stays clear
+                    if (originMode == 0 && len > 16) {
+                        sx = ox + (int)(dx / len * 6);
+                        sy = oy + (int)(dy / len * 6);
                     }
-                    if (th >= 2) thickLine(g, sx, sy, ex, ey, 0xFF000000, th + 2);
-                    thickLine(g, sx, sy, ex, ey, col, th);
+                    thinLine(g, sx, sy, ex, ey, col, th);
                 }
                 if (marks || !t.line()) {
-                    int half = Math.max(2, th + 1);
-                    g.fill(ex - half - 1, ey - half - 1, ex + half + 1, ey + half + 1, 0xFF000000);
-                    g.fill(ex - half, ey - half, ex + half, ey + half, col);
+                    int half = Math.max(1, th + 1);
+                    g.fill(ex - half, ey - half, ex + half + 1, ey + half + 1, col);
                 }
                 if (labels && !edge && t.label() != null) {
                     int lw = mc.font.width(t.label());
-                    int lx = ex - lw / 2, ly = ey - th - 14;
-                    g.fill(lx - 2, ly - 1, lx + lw + 2, ly + 9, 0xAA000000);
-                    g.text(mc.font, t.label(), lx, ly, col, true);
+                    int lx = ex - lw / 2, ly = ey - 14;
+                    g.fill(lx - 2, ly - 1, lx + lw + 2, ly + 9, 0x80000000);
+                    g.text(mc.font, t.label(), lx, ly, 0xFF000000 | rgb, true);
                 }
             }
         }
@@ -1614,7 +1671,7 @@ implements ClientModInitializer {
 
     // Category columns with dropdowns: click a module to switch it on or off, right-click (or the arrow) to open its settings.
     private static final class MenuScreen extends Screen {
-        private static final String[] CATS = {"RENDER", "FINDER", "MISC", "HUD", "CLIENT"};
+        private static final String[] CATS = {"RENDER", "FINDER", "MISC", "HUD", "TRACERS", "CLIENT"};
         private static final int GAP = 4;
         private static float scroll = 0f, scrollTarget = 0f;
         private static final Set<String> OPEN = new LinkedHashSet<>();
@@ -1651,6 +1708,13 @@ implements ClientModInitializer {
             return new Row(name, null, () -> {}, List.of(), desc, skey, min, max, step, def, unit);
         }
 
+        // the tracer look settings start opened, since that is the point of the column
+        static {
+            OPEN.add("c4:Look (all tracers)");
+        }
+
+        private static final String[] TRACER_COLORS = {"Per target", "Theme", "White"};
+        private static final String[] TRACER_ORIGINS = {"Crosshair", "Bottom center"};
         private static final String[] NAME_SIZE = {"Tiny", "Small", "Normal", "Large"};
         private static final String[] COLOR_NAMES = {"Default", "Red", "Orange", "Yellow", "Green", "Cyan", "Blue", "Purple", "Pink", "White", "Brown"};
 
@@ -1675,13 +1739,13 @@ implements ClientModInitializer {
                             row("Show health", "nameHp", "Health in the tag")),
                     row("Player Tracers", "tracers", "Lines to other players"),
                     row("Mob ESP", "mobEsp", "Boxes on hostile mobs",
-                            slider("Fill", "mobFill", 20, 0, 100, 5, "%", "0% = outline only"),
+                            slider("Fill", "mobFill", 0, 0, 100, 5, "%", "0% = outline only"),
                             slider("Line width", "mobLW", 4, 1, 12, 1, "", "Thickness of the box outline"),
                             slider("Range", "mobRange", 64, 16, 128, 16, "m", "How far away mobs are shown"),
                             pick("Color", "mobColor", 0, COLOR_NAMES, "Default is red"),
                             row("Mob tracers", "mobTracers", "Lines to hostile mobs")),
                     row("Item ESP", "itemEsp", "Boxes on dropped items",
-                            slider("Fill", "itemFill", 25, 0, 100, 5, "%", "0% = outline only"),
+                            slider("Fill", "itemFill", 0, 0, 100, 5, "%", "0% = outline only"),
                             slider("Line width", "itemLW", 3, 1, 12, 1, "", "Thickness of the box outline"),
                             slider("Range", "itemRange", 48, 16, 128, 16, "m", "How far away items are shown"),
                             pick("Color", "itemColor", 0, COLOR_NAMES, "Default is mint green"),
@@ -1727,7 +1791,7 @@ implements ClientModInitializer {
                             row("Chunk beam", "chunkBeam", "Tall beam through the chunk"),
                             row("Sus list", "susList", "Top 5 chunks with coords on screen"),
                             slider("Top chunks", "susTop", 4, 1, 10, 1, "", "How many chunks get a box"),
-                            slider("Hotspot fill", "chunkFill", 12, 0, 100, 4, "%", "How solid the base box looks"),
+                            slider("Hotspot fill", "chunkFill", 0, 0, 100, 4, "%", "How solid the base box looks"),
                             action("Min score: " + Settings.sens, "Lower shows more chunks", () -> { Settings.sens = Settings.sens == 2 ? 3 : Settings.sens == 3 ? 6 : Settings.sens == 6 ? 12 : Settings.sens == 12 ? 20 : 2; Settings.save(); }),
                             action("Scan range: " + Settings.susRange + " chunks", "Limited by your render distance", () -> {
                                 Settings.susRange = Settings.susRange == 8 ? 12 : Settings.susRange == 12 ? 16 : Settings.susRange == 16 ? 24 : Settings.susRange == 24 ? 32 : 8;
@@ -1735,7 +1799,7 @@ implements ClientModInitializer {
                             })),
                     row("Geode Finder", "geode", "Box, tracer and label on amethyst geodes",
                             row("Geode tracers", "geodeTracers", "Line to each geode"),
-                            slider("Fill", "geodeFill", 15, 0, 100, 5, "%", "0% = outline only"),
+                            slider("Fill", "geodeFill", 0, 0, 100, 5, "%", "0% = outline only"),
                             slider("Line width", "geodeLW", 4, 1, 12, 1, "", "Thickness of the box outline")),
                     row("Spawner ESP", "spawnerEsp", "Marks mob spawners through walls"),
                     row("Hole ESP", "hole", "Safe 1x1 holes on the floor",
@@ -1766,22 +1830,39 @@ implements ClientModInitializer {
                     row("Light level", "lightHud", "Block and sky light where you stand"),
                     row("Session timer", "timer", "How long you have been playing"),
                     row("Crosshair", "crosshair", "Themed crosshair on screen"));
+            if (cat == 4) return List.of(
+                    row("All tracers", "tracerScreen", "Master switch: nothing is drawn when this is off"),
+                    action("Flip every tracer", "Turns every tracer below on or off together", () -> Menu.toggle("allTracers", "All Tracers")),
+                    row("Players", "tracers", "Lines to other players"),
+                    row("Mobs", "mobTracers", "Lines to hostile mobs"),
+                    row("Items", "itemTracers", "Lines to dropped items"),
+                    row("Blocks and spawners", "blockTracers", "Lines to the blocks you picked"),
+                    row("Chunks", "chunkTracer", "Line to the best Sus Chunk"),
+                    row("Geodes", "geodeTracers", "Line to each geode"),
+                    row("Waypoints", "waypointTracers", "Line to each saved waypoint"),
+                    group("Look (all tracers)", "These settings change every tracer",
+                            slider("Thickness", "tracerPx", 1, 1, 4, 1, "px", "1 = a thin straight line"),
+                            slider("Opacity", "tracerAlpha", 80, 10, 100, 5, "%", "How see-through the lines are"),
+                            pick("Color", "tracerColor", 0, TRACER_COLORS, "Per target, your theme, or white"),
+                            pick("Starts at", "tracerOrigin", 0, TRACER_ORIGINS, "The crosshair or the bottom of the screen"),
+                            slider("Max distance", "tracerRange", 0, 0, 512, 16, "m", "Farther targets get no line. 0 = no limit"),
+                            slider("Max block lines", "tracerMax", 24, 4, 128, 4, "", "Block tracers shown at once"),
+                            row("End markers", "tracerMark", "Small square at the end of each line"),
+                            row("Distance labels", "tracerLabels", "Meters at the end of each line"),
+                            row("World lines", "tracerWorld", "Also draw lines in the 3D world")));
             return List.of(
                     action("Theme: " + Settings.THEMES[Settings.theme], "Click to cycle the accent color", () -> { Settings.theme = (Settings.theme + 1) % Settings.THEMES.length; Settings.save(); }),
-                    row("Tracers", "tracerScreen", "Lines from your crosshair to targets",
-                            slider("Line width", "tracerPx", 3, 1, 8, 1, "px", "Thickness of the screen lines"),
-                            row("End markers", "tracerMark", "Square at the end of each line"),
-                            row("Distance labels", "tracerLabels", "Meters at the end of each line"),
-                            row("World lines", "tracerWorld", "Also draw lines in the 3D world")),
                     row("Screen boxes", "espScreen", "ESP boxes on your screen: through walls, any distance"),
                     row("World boxes", "espWorld", "Also draw 3D wireframe boxes in the world"),
-                    group("Box Style", "Look of block, hole and chunk boxes",
+                    group("Box Style", "Thin see-through outlines",
+                            slider("Outline thickness", "boxPx", 1, 1, 4, 1, "px", "1 = a thin line"),
+                            slider("Outline opacity", "boxAlpha", 75, 20, 100, 5, "%", "How see-through the outline is"),
+                            slider("Box fill", "boxFill", 0, 0, 100, 5, "%", "0% = outline only"),
                             slider("Min box size", "boxMin", 8, 4, 30, 1, "px", "Smallest a far box can get on screen"),
-                            slider("Box width", "boxLW", 5, 1, 12, 1, "", "Outline thickness"),
-                            slider("Box fill", "boxFill", 30, 0, 100, 5, "%", "How solid the boxes look")),
-                    action("ESP strength: " + Settings.POWER[Settings.power], "Multiplies every line width", () -> { Settings.power = (Settings.power + 1) % Settings.POWER.length; Settings.save(); }),
+                            slider("3D box width", "boxLW", 5, 1, 12, 1, "", "Only used by World boxes")),
+                    action("ESP strength: " + Settings.POWER[Settings.power], "Multiplies 3D line widths", () -> { Settings.power = (Settings.power + 1) % Settings.POWER.length; Settings.save(); }),
                     action("Toggle all ESP", "Turns every ESP module on or off", () -> Menu.toggle("all", "All ESP")),
-                    action("Toggle all tracers", "Turns every tracer on or off", () -> Menu.toggle("allTracers", "All Tracers")),
+                    action("Refresh all ESP", "Rescan everything from scratch", () -> Menu.refreshAll()),
                     action("Keybinds", "Options > Controls > Key Binds > Nova Client", () -> Extras.toast("Options > Controls > Key Binds > Nova Client")));
         }
 
@@ -2187,9 +2268,9 @@ implements ClientModInitializer {
     }
 
     public static final class Settings {
-        public static final String[] THEMES = {"Violet", "Ocean", "Crimson", "Mint", "Rainbow"};
+        public static final String[] THEMES = {"Violet", "Ocean", "Crimson", "Mint", "Sunset", "Gold", "Ice", "Pink", "Rainbow"};
         public static final String[] POWER = {"Normal", "Strong", "Max"};
-        private static final int[] COLORS = {0xFF8B5CF6, 0xFF2F8CFF, 0xFFE5484D, 0xFF2FBF8F};
+        private static final int[] COLORS = {0xFF8B5CF6, 0xFF2F8CFF, 0xFFE5484D, 0xFF2FBF8F, 0xFFFF7A18, 0xFFFFC53D, 0xFF7DD3FC, 0xFFFF5FA2};
         static final Properties P = new Properties();
         public static boolean susChunk, fullbright, esp, storageEsp, tracers, chunkBoxes, waypoints, radar, lights, names, chunkLabels, hud, geode, sprint, zoom, fps, alert, info, overlay, blockTracers, blockBoxes, hole, holeAll;
         public static int theme = 0, range = 8, sens = 3, power = 2, holeRange = 8, tracerCount = 8, susRange = 12;
@@ -2244,7 +2325,7 @@ implements ClientModInitializer {
         }
 
         static int fillA() {
-            int pct = cyc("boxFill", 30);
+            int pct = cyc("boxFill", 0);
             return pct <= 0 ? 0 : Math.min(255, pct * 255 / 100);
         }
 
@@ -2286,7 +2367,7 @@ implements ClientModInitializer {
         }
 
         static void load() {
-            for (String k : new String[]{"susChunk", "chunkBoxes", "chunkLabels", "waypoints", "radar", "names", "hud", "blockTracers", "geodeTracers", "espScreen", "blockBoxes", "tracerScreen", "tracerMark", "tracerLabels", "glow", "nameDist", "nameHp"}) {
+            for (String k : new String[]{"susChunk", "chunkBoxes", "chunkLabels", "waypoints", "radar", "names", "hud", "blockTracers", "geodeTracers", "waypointTracers", "espScreen", "blockBoxes", "tracerScreen", "tracerMark", "tracerLabels", "glow", "nameDist", "nameHp"}) {
                 P.setProperty(k, "true");
             }
             try {
